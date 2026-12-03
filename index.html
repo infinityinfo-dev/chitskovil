@@ -751,7 +751,7 @@ function pendingDuesByPerson(filterFn){
 function reminderTargets(audience){
   const targets = []; let noEmail = 0;
   if(audience==='all'){
-    state.people.forEach(p=>{ if(p.portalEmail) targets.push({email:p.portalEmail, name:p.name, months:'', amount:0, group:''}); });
+    state.people.forEach(p=>{ if(p.portalEmail && !targets.some(t=>normEmail(t.email)===normEmail(p.portalEmail))) targets.push({email:p.portalEmail, name:p.name, months:'', amount:0, group:''}); });
     (state.refs||[]).forEach(r=>{ if(r.portalEmail && !targets.some(t=>normEmail(t.email)===normEmail(r.portalEmail))) targets.push({email:r.portalEmail, name:r.name, months:'', amount:0, group:''}); });
     return {targets, noEmail: state.people.filter(p=>!p.portalEmail).length};
   }
@@ -787,7 +787,7 @@ function renderRemindersPage(){
   const withDevice = targets.filter(t=>devicesFor(t.email)>0).length;
   const audOptions = [['pending','Everyone with pending dues']]
     .concat((state.refs||[]).map(r=>['ref:'+r.name, 'Pending dues — '+r.name+"'s group"]))
-    .concat(state.chits.map(c=>['chit:'+c.id, 'Pending dues — '+c.name]))
+    .concat(state.chits.map(c=>['chit:'+c.id, 'Pending dues — '+chitLabel(c)]))
     .concat([['all','Everyone with a login']]);
   const settings = state.reminderSettings || {};
   const perm = (typeof Notification!=='undefined') ? Notification.permission : 'unsupported';
@@ -809,7 +809,7 @@ function renderRemindersPage(){
       <div class="field"><label>Message</label><textarea id="remBody" rows="3" style="width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;">${escapeHtml(body)}</textarea>
         <p style="font-size:11px;color:var(--ink-soft);margin:4px 0 0;">{name} {months} {amount} {group} are filled in for each person.</p></div>
       <p style="font-size:12.5px;margin:6px 0;"><b>${targets.length}</b> ${targets.length===1?'person':'people'} will get this${targets.length ? ' — '+withDevice+' with Reminders turned on' : ''}.${noEmail ? ' '+noEmail+' more have no login email and cannot be reached.' : ''}${preview ? '<br><span style="color:var(--ink-soft);">'+preview+'</span>' : ''}</p>
-      <div class="toolbar"><button class="btn primary" id="btnQueueReminder" ${targets.length?'':'disabled'}>Queue reminder</button><button class="btn" id="btnQueueAll">Queue to ALL</button><button class="btn ghost small" id="btnRemTest">Send a test to me</button></div>
+      <div class="toolbar"><button class="btn primary" id="btnQueueReminder" ${targets.length?'':'disabled'}>Queue reminder</button><button class="btn ghost small" id="btnRemTest">Send a test to me</button></div>
     </div>
     <div class="card">
       <h3>Automatic daily reminders</h3>
@@ -824,8 +824,14 @@ function renderRemindersPage(){
       ${(()=>{
         const up = upcomingChitDates();
         const noDay = activeChits().filter(c=>!c.chitDay);
-        const rows = up.map(u=>`<tr><td><b>${escapeHtml(chitLabel(u.chit))}</b></td><td>${prettyDate(u.date)}</td><td class="right">${u.inDays===0 ? 'today' : 'in '+u.inDays+' day'+(u.inDays===1?'':'s')}</td></tr>`).join('');
-        return (rows ? `<div class="table-scroll"><table><thead><tr><th>Group</th><th>Next chit date</th><th class="right">When</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p style="font-size:12.5px;color:var(--ink-soft);margin:0;">No group has a chit day set yet.</p>')
+        const reach = c=>{
+          const ms = c.members.filter(m=>!m.isOrg);
+          const logins = ms.map(m=>state.people.find(x=>x.id===m.personId)).filter(p=>p && p.portalEmail);
+          const dev = logins.filter(p=>devicesFor(p.portalEmail)>0).length;
+          return logins.length+' of '+ms.length+' have a login · '+dev+' have reminders on';
+        };
+        const rows = up.map(u=>`<tr><td><b>${escapeHtml(chitLabel(u.chit))}</b></td><td>${prettyDate(u.date)}</td><td class="right">${u.inDays===0 ? 'today' : 'in '+u.inDays+' day'+(u.inDays===1?'':'s')}</td><td style="white-space:normal;min-width:150px;font-size:12px;">${reach(u.chit)}</td></tr>`).join('');
+        return (rows ? `<div class="table-scroll"><table><thead><tr><th>Group</th><th>Next chit date</th><th class="right">When</th><th>Members who can get reminders</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p style="font-size:12.5px;color:var(--ink-soft);margin:0;">No group has a chit day set yet.</p>')
           + (noDay.length ? `<p style="font-size:12px;color:var(--red);margin:8px 0 0;">Set the "Chit day" in group settings to enable date reminders for: ${noDay.map(c=>escapeHtml(chitLabel(c))).join(', ')}.</p>` : '');
       })()}
       <div class="legend"><span style="color:var(--ink-soft);">With the date switches on, every member of a running group gets a reminder 2 days before and again on the morning of the chit date (about 9:00 AM).</span></div>
@@ -837,7 +843,6 @@ function renderRemindersPage(){
     </div>
     <div class="card">
       <h3>Recent reminders</h3>
-      <div class="toolbar"><button class="btn small" id="btnClearQueue" ${reminderItems.some(i=>i.status==='queued')?'':'disabled'}>Clear pending (${reminderItems.filter(i=>i.status==='queued').length})</button></div>
       <div class="table-scroll"><table>
         <thead><tr><th>When</th><th>To</th><th>Message</th><th>Status</th></tr></thead>
         <tbody>${history || `<tr><td colspan="4" style="text-align:center;color:var(--ink-soft);padding:16px;">Nothing sent yet.</td></tr>`}</tbody>
@@ -1000,7 +1005,8 @@ function renderInner(){
   const role = avail.includes(ui.role) ? ui.role : avail[0];
   if(role==='admin') startReminderSubs();
   if(role==='member'){
-    app.innerHTML = renderMemberPortal(roles.person);
+    const chosen = roles.people.find(p=>p.id===ui.memberPersonId) || roles.people[0];
+    app.innerHTML = renderMemberPortal(chosen, roles.people);
     attachMemberPortalEvents();
     return;
   }
@@ -1282,8 +1288,8 @@ function renderRemovedCard(chit){
 function renderAdminEmailsCard(){
   const list = state.adminEmails || [];
   const rows = list.map(e=>{
-    const person = findPersonByPortalEmail(e), ref = findRefByPortalEmail(e);
-    const also = [ref ? 'Group admin ('+ref.name+')' : '', person ? 'Member ('+person.name+')' : ''].filter(Boolean).join(' · ');
+    const people = findPeopleByPortalEmail(e), ref = findRefByPortalEmail(e);
+    const also = [ref ? 'Group admin ('+ref.name+')' : '', people.length ? 'Member ('+people.map(p=>p.name).join(', ')+')' : ''].filter(Boolean).join(' · ');
     return `<tr><td><b>${escapeHtml(e)}</b></td><td>${also ? escapeHtml(also) : '<span style="color:var(--ink-soft);">portal admin only</span>'}</td><td><button class="btn ghost small" data-admin-del="${escapeAttr(e)}" title="Remove">✕</button></td></tr>`;
   }).join('');
   return `
@@ -1322,7 +1328,7 @@ function renderPeople(){
     let groups = [], slotCount=0, totalTaken=0, pendingMonths=0;
     state.chits.forEach(c=>{
       c.members.filter(m=>m.personId===p.id).forEach(m=>{
-        groups.push(c.name);
+        groups.push(chitLabel(c));
         slotCount += (m.slots||[]).length;
         (m.slots||[]).forEach(s=>{ totalTaken += Number(s.chitTakenAmount)||0; });
         if(!m.isOrg) pendingMonths += Object.values(m.payments||{}).filter(v=>v==='pending').length;
@@ -1357,7 +1363,12 @@ function renderPeople(){
 }
 
 /* ============================= MEMBER PORTAL (read-only, per-person) ============================= */
-function renderMemberPortal(person){
+function siblingBarHtml(person, siblings){
+  if(!siblings || siblings.length<2) return '';
+  return `<div class="portal-nav" style="position:static;margin-bottom:10px;"><span style="font-size:11.5px;color:var(--ink-soft);align-self:center;white-space:nowrap;">Viewing</span>${siblings.map(p=>`<button class="${p.id===person.id?'active':''}" data-member-person="${p.id}">${escapeHtml(p.name)}</button>`).join('')}</div>`;
+}
+
+function renderMemberPortal(person, siblings){
   // One soft colour per chit number won, so several wins in the same group stay easy to tell apart.
   const SLOT_COLOURS = [
     {bg:'#FFF1D6', bd:'#E0A526'},
@@ -1473,6 +1484,7 @@ function renderMemberPortal(person){
   return `
     <div style="max-width:720px;width:100%;margin:0 auto;padding:20px 16px 60px;">
       ${roleBarHtml('member')}
+      ${siblingBarHtml(person, siblings)}
       <div class="topbar">
         <div><h2>My Chit Details</h2><div class="sub">${escapeHtml(person.name)}${totalSlots ? ' — ★ marks the chit you won; each colour is a different chit number' : ''}</div></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;"><button class="btn" data-enable-reminders="1">&#128276; Reminders</button><button class="btn" id="btnMemberSignOut">Sign Out</button></div>
@@ -1485,6 +1497,9 @@ function renderMemberPortal(person){
 
 function attachMemberPortalEvents(){
   attachRoleEvents(); attachNotifyEvents();
+  document.querySelectorAll('[data-member-person]').forEach(el=>{
+    el.addEventListener('click', ()=>{ ui.memberPersonId = el.dataset.memberPerson; ui.portalView = 'dashboard'; render(); window.scrollTo(0,0); });
+  });
   document.getElementById('btnMemberSignOut')?.addEventListener('click', ()=> signOut(auth));
   document.querySelectorAll('[data-portal-view]').forEach(el=>{
     el.addEventListener('click', ()=>{ ui.portalView = el.dataset.portalView; render(); window.scrollTo(0,0); });
@@ -1827,7 +1842,7 @@ function renderReportMonth(){
       if(m.isOrg) return;
       const st = m.payments[mk];
       if(!st) return;
-      paymentRows.push({group:c.name, name:personName(m.personId), refBy:personRefBy(m.personId), status:st, amount:monthlyAmount(c)});
+      paymentRows.push({group:chitLabel(c), name:personName(m.personId), refBy:personRefBy(m.personId), status:st, amount:monthlyAmount(c)});
     });
   });
   const statusLabel = {paid:'Paid', pending:'Pending', late:'Late-paid'};
@@ -1909,7 +1924,7 @@ function renderReportPending(){
       if(m.isOrg) return;
       Object.keys(m.payments||{}).forEach(mk=>{
         if(m.payments[mk]==='pending'){
-          items.push({group:c.name, name:personName(m.personId), refBy:personRefBy(m.personId), month:mk, amount:mAmt});
+          items.push({group:chitLabel(c), name:personName(m.personId), refBy:personRefBy(m.personId), month:mk, amount:mAmt});
         }
       });
     });
@@ -1950,9 +1965,9 @@ function renderReportDistribution(){
       (m.slots||[]).forEach(s=>{
         if(s.takenChitNo){
           const monthKey = addMonths(c.startMonth, Number(s.takenChitNo)-1);
-          items.push({group:c.name, chitNo:Number(s.takenChitNo), name:personName(m.personId), refBy:personRefBy(m.personId), month:monthKey, amount:Number(s.chitTakenAmount)||0});
+          items.push({group:chitLabel(c), chitNo:Number(s.takenChitNo), name:personName(m.personId), refBy:personRefBy(m.personId), month:monthKey, amount:Number(s.chitTakenAmount)||0});
         } else if(s.chitTakenAmount) {
-          unassigned.push({group:c.name, name:personName(m.personId), amount:Number(s.chitTakenAmount)||0});
+          unassigned.push({group:chitLabel(c), name:personName(m.personId), amount:Number(s.chitTakenAmount)||0});
         }
       });
     });
@@ -2004,7 +2019,7 @@ function renderReportNonTaker(){
     c.members.forEach(m=>{
       const hasSlot = (m.slots||[]).some(s=>s.takenChitNo);
       if(!hasSlot){
-        rows.push({group:c.name, name:personName(m.personId), refBy:personRefBy(m.personId)});
+        rows.push({group:chitLabel(c), name:personName(m.personId), refBy:personRefBy(m.personId)});
       }
     });
   });
@@ -2382,25 +2397,6 @@ function attachEvents(){
       sendRemindersNow(title, body, targets);
     }, 'Queue reminder');
   });
-  document.getElementById('btnQueueAll')?.addEventListener('click', ()=>{
-    const {targets, noEmail} = reminderTargets('all');
-    if(!targets.length){ notify('Nobody has a login email yet.'); return; }
-    const title = ui.remTitle!==undefined ? ui.remTitle : 'Chit reminder';
-    const body = ui.remBody!==undefined ? ui.remBody : DEFAULT_REMINDER;
-    askConfirm('Queue this reminder for ALL '+targets.length+' people with a login?'+(noEmail ? '\n\n'+noEmail+' more have no login email and will be skipped.' : ''), ()=>{
-      sendRemindersNow(title, body, targets);
-    }, 'Queue to all');
-  });
-  document.getElementById('btnClearQueue')?.addEventListener('click', ()=>{
-    const n = reminderItems.filter(i=>i.status==='queued').length;
-    if(!n) return;
-    askConfirm('Cancel '+n+' pending reminder'+(n===1?'':'s')+'?\n\nThey will NOT be sent.', ()=>{
-      const items = reminderItems.map(i=> i.status==='queued' ? {...i, status:'cancelled'} : i);
-      setDoc(doc(db,'chitLedgerApp','reminders'), {items}, {merge:true})
-        .then(()=>notify(n+' pending reminder'+(n===1?'':'s')+' cancelled.'))
-        .catch(e=>notify('Could not clear the queue: '+((e && e.message) || e)));
-    }, 'Clear pending');
-  });
   document.getElementById('btnRemCheck')?.addEventListener('click', ()=>{ runReminderCheck(); });
   document.getElementById('btnRemLocal')?.addEventListener('click', ()=>{ showLocalTest(); });
   document.getElementById('btnRemTest')?.addEventListener('click', ()=>{
@@ -2560,7 +2556,8 @@ function attachEvents(){
         const email = el.value.trim(), ov = p.portalEmail||'';
         if(email===ov) return;
         if(email && emailInUse(email, {personId:p.id})){ notify('That login email is already used by another person.'); return; }
-        confirmChange('Change the portal login email for '+p.name+'?', ov||'none', email||'none', ()=>{ p.portalEmail = email; });
+        const sharing = email ? state.people.filter(x=>x.id!==p.id && normEmail(x.portalEmail)===normEmail(email)) : [];
+        confirmChange('Change the portal login email for '+p.name+'?', ov||'none', (email||'none')+(sharing.length ? '\n\nShared with '+sharing.map(x=>x.name).join(', ')+' — they will use one login and can switch between members.' : ''), ()=>{ p.portalEmail = email; });
         return;
       }
 
@@ -2639,7 +2636,7 @@ function attachEvents(){
       c.members.forEach(m=>{
         if(m.isOrg) return;
         Object.keys(m.payments||{}).forEach(mk=>{
-          if(m.payments[mk]==='pending') items.push([monthLabel(mk), c.name, personName(m.personId), personRefBy(m.personId), mAmt]);
+          if(m.payments[mk]==='pending') items.push([monthLabel(mk), chitLabel(c), personName(m.personId), personRefBy(m.personId), mAmt]);
         });
       });
     });
@@ -2652,7 +2649,7 @@ function attachEvents(){
         (m.slots||[]).forEach(s=>{
           if(s.takenChitNo){
             const mk = addMonths(c.startMonth, Number(s.takenChitNo)-1);
-            items.push([c.name, s.takenChitNo, monthLabel(mk), personName(m.personId), personRefBy(m.personId), Number(s.chitTakenAmount)||0]);
+            items.push([chitLabel(c), s.takenChitNo, monthLabel(mk), personName(m.personId), personRefBy(m.personId), Number(s.chitTakenAmount)||0]);
           }
         });
       });
@@ -2747,14 +2744,19 @@ function emailInUse(email, except){
   if(!lower) return false;
   except = except || {};
   if(except.kind==='ref') return (state.refs||[]).some(r=>r.id!==except.refId && normEmail(r.portalEmail)===lower);
-  return state.people.some(p=>p.id!==except.personId && normEmail(p.portalEmail)===lower);
+  return false;   // several people may share one login email (e.g. a family) — after signing in they switch between members
 }
 // ---- Roles: one login can be portal admin, group admin and member at once ----
+function findPeopleByPortalEmail(email){
+  if(!email) return [];
+  return state.people.filter(p=>p.portalEmail && normEmail(p.portalEmail)===normEmail(email));
+}
 function rolesFor(email){
-  const person = findPersonByPortalEmail(email);
+  const people = findPeopleByPortalEmail(email);
+  const person = people[0] || null;
   const ref = findRefByPortalEmail(email);
   const listed = (state.adminEmails||[]).some(a=>normEmail(a)===normEmail(email));
-  return {person, ref, admin: (!person && !ref) || listed};
+  return {person, people, ref, admin: (!person && !ref) || listed};
 }
 function availableRoles(r){
   const a = [];
@@ -3275,7 +3277,11 @@ function renderModal(){
       const changes = [];
       if(name!==p.name) changes.push('Name: '+p.name+' → '+name);
       if(refVal!==(p.refBy||'')) changes.push('Ref By: '+(p.refBy||'none')+' → '+(refVal||'none'));
-      if(email!==(p.portalEmail||'')) changes.push('Login email: '+(p.portalEmail||'none')+' → '+(email||'none'));
+      if(email!==(p.portalEmail||'')){
+        changes.push('Login email: '+(p.portalEmail||'none')+' → '+(email||'none'));
+        const sharing = email ? state.people.filter(x=>x.id!==p.id && normEmail(x.portalEmail)===normEmail(email)) : [];
+        if(sharing.length) changes.push('Shared with '+sharing.map(x=>x.name).join(', ')+' (one login, switch between members)');
+      }
       if(!changes.length){ render(); return; }
       confirmChange('Save these changes?', null, changes.join('\n'), ()=>{ p.name = name; p.refBy = refVal; p.portalEmail = email; });
     };
