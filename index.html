@@ -113,6 +113,19 @@
   .pay-cell.pending{background:var(--red-soft);color:var(--red);border-color:#F7C9C6;}
   .pay-cell.late{background:var(--blue-soft);color:var(--blue);border-color:#C7DEFB;}
   .pay-cell.future{background:transparent;color:#D8DEDC;border-style:dashed;cursor:default;}
+  .rc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-width:64px;min-height:42px;padding:3px 5px;border-radius:9px;border:1px solid var(--line);cursor:pointer;font-size:11.5px;font-weight:700;line-height:1.15;text-align:center;}
+  .rc small{font-size:10.5px;font-weight:600;opacity:.95;}
+  .rc small.nm{font-style:italic;font-weight:500;opacity:.7;}
+  .rc.paid{background:var(--green-soft);color:var(--green);border-color:#BFE8CE;}
+  .rc.pending{background:var(--red-soft);color:var(--red);border-color:#F7C9C6;}
+  .rc.late{background:var(--blue-soft);color:var(--blue);border-color:#C7DEFB;}
+  .rc.blank{background:transparent;color:#9AA7A3;border-style:dashed;}
+  .rc-key{display:flex;flex-wrap:wrap;gap:6px 14px;margin:10px 2px 0;font-size:11.5px;color:var(--ink-soft);}
+  .rc-key span{display:inline-flex;align-items:center;gap:6px;}
+  .sw{display:inline-block;width:14px;height:14px;border-radius:4px;border:1px solid var(--line);}
+  .sw.paid{background:var(--green-soft);border-color:#BFE8CE;} .sw.pending{background:var(--red-soft);border-color:#F7C9C6;}
+  .sw.late{background:var(--blue-soft);border-color:#C7DEFB;} .sw.blank{border-style:dashed;}
+  tfoot .sumrow td{background:var(--gold-soft);font-size:12px;} tfoot .sumrow.pos td:not(:first-child){color:var(--green);} tfoot .sumrow.neg td:not(:first-child){color:var(--red);}
   .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--ink-soft);margin-top:10px;}
   .legend span{display:inline-flex;align-items:center;gap:6px;}
   .legend i{width:14px;height:14px;border-radius:4px;display:inline-block;}
@@ -214,9 +227,9 @@
    6. Firestore Database -> Rules tab -> paste the rules from the guide, then Publish.
 ============================================================================= */
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.8.0/firebase-app.js';
-import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, sendPasswordResetEmail, reauthenticateWithCredential, EmailAuthProvider }
   from 'https://www.gstatic.com/firebasejs/12.8.0/firebase-auth.js';
-import { getFirestore, doc, setDoc, onSnapshot, serverTimestamp, enableIndexedDbPersistence, arrayUnion }
+import { getFirestore, doc, setDoc, getDoc, runTransaction, onSnapshot, serverTimestamp, enableIndexedDbPersistence, clearIndexedDbPersistence, terminate, arrayUnion }
   from 'https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js';
 
 const FIREBASE_CONFIG = {
@@ -319,8 +332,17 @@ function subscribeToCloudData(){
   unsubscribeSnapshot = onSnapshot(CLOUD_DOC(), (snap)=>{
     cloudOk = true;
     if(snap.exists() && snap.data().payload){
+      const ms = (snap.metadata && snap.metadata.hasPendingWrites) ? null : stampMs(snap);
+      if(dirty || saving || conflict){
+        // The user has changes that are not saved yet: never replace them silently with a remote copy.
+        // The next save notices the newer remote data and asks what to do.
+        return;
+      }
       state = JSON.parse(snap.data().payload);
       migrate();
+      lastLoggedJson = JSON.stringify(state);
+      logLoginOnce();
+      if(ms !== null) lastSeenStamp = ms;
       cloudMeta.updatedBy = snap.data().updatedBy || null;
     } else if(!state){
       state = defaultState();
@@ -334,27 +356,160 @@ function subscribeToCloudData(){
   });
 }
 
+/* ---- Saving. Every save checks that nobody else saved in the meantime (uses the existing updatedAt
+   stamp — no new database field). If they did, nothing is overwritten and the user chooses. ---- */
+let lastSeenStamp = null, saving = false, saveAgain = false, dirty = false, timerPending = false, conflict = null;
+function stampMs(snap){
+  const d = snap && typeof snap.data === 'function' ? snap.data() : null;
+  const t = d && d.updatedAt;
+  return (t && typeof t.toMillis === 'function') ? t.toMillis() : null;
+}
 function scheduleSave(){
+  dirty = true; timerPending = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(persist, 350);
 }
 
 async function persist(){
+  timerPending = false;
   if(!auth || !auth.currentUser || !state) return;
+  if(conflict) return;                    // waiting for the user to decide
+  if(saving){ saveAgain = true; return; }
+  saving = true;
   try{
-    await setDoc(CLOUD_DOC(), {
-      payload: JSON.stringify(state),
-      updatedAt: serverTimestamp(),
-      updatedBy: auth.currentUser.email
-    });
+    do{
+      saveAgain = false;
+      const payload = JSON.stringify(state);
+      const email = auth.currentUser.email;
+      let committed = false;
+      const online = !(typeof navigator !== 'undefined' && navigator.onLine === false);
+      if(online){
+        try{
+          await runTransaction(db, async (tx)=>{
+            const snap = await tx.get(CLOUD_DOC());
+            const remoteMs = snap.exists() ? stampMs(snap) : null;
+            if(snap.exists() && lastSeenStamp !== null && remoteMs !== null && remoteMs !== lastSeenStamp){
+              const err = new Error('conflict'); err.isConflict = true;
+              err.remotePayload = snap.data().payload; err.remoteMs = remoteMs;
+              throw err;
+            }
+            tx.set(CLOUD_DOC(), { payload, updatedAt: serverTimestamp(), updatedBy: email });
+          });
+          committed = true;
+        }catch(e){
+          if(e && e.isConflict){
+            conflict = { payload: e.remotePayload, ms: e.remoteMs };
+            cloudOk = true; ui.modal = { type: 'conflict' }; render();
+            return;
+          }
+          console.warn('Checked save failed, queuing the write instead:', e);
+        }
+      }
+      if(!committed){
+        await setDoc(CLOUD_DOC(), { payload, updatedAt: serverTimestamp(), updatedBy: email });   // queued while offline
+      }
+      try{
+        const after = await getDoc(CLOUD_DOC());
+        const ms = stampMs(after);
+        if(ms !== null && !(after.metadata && after.metadata.hasPendingWrites)) lastSeenStamp = ms;
+      }catch(_){}
+      logChanges(payload);
+    }while(saveAgain);
+    dirty = timerPending;
     cloudOk = true;
   }catch(e){
     console.warn('Cloud save failed:', e);
     cloudOk = false;
     render();
+  }finally{
+    saving = false;
   }
 }
+/* ============================= INPUT SANITIZING (security) =============================
+   Everything read from the shared database is treated as untrusted. Ids become safe tokens, month keys
+   and statuses are validated, numbers are coerced. Normal data (generated ids, YYYY-MM keys) is unchanged. */
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+function safeId(v){
+  if(v===null || v===undefined) return v;
+  const s = String(v);
+  return SAFE_ID_RE.test(s) ? s : (s.replace(/[^A-Za-z0-9_-]/g,'_').slice(0,80) || '_');
+}
+function safeStr(v){ return (v===null || v===undefined) ? '' : String(v); }
+function safeNum(v, d){ if(v===null || v===undefined || v==='') return d; const n = Number(v); return Number.isFinite(n) ? n : d; }
+function cleanMonthMap(obj, valueOk){
+  const out = {};
+  if(!obj || typeof obj!=='object' || Array.isArray(obj)) return out;
+  Object.keys(obj).forEach(k=>{ if(MONTH_RE.test(k) && (!valueOk || valueOk(obj[k]))) out[k] = obj[k]; });
+  return out;
+}
+const STATUS_OK = v=>v==='paid' || v==='pending' || v==='late';
+const MODE_OK = v=>v==='cash' || v==='upi';
+const MONEY_OK = v=>v==='' || (typeof v==='number' && isFinite(v)) || (typeof v==='string' && /^-?\d+(\.\d+)?$/.test(v));
+function cleanMember(m){
+  m.id = safeId(m.id); m.personId = safeId(m.personId);
+  if(m.sno!==undefined) m.sno = safeNum(m.sno, 0);
+  m.payments = cleanMonthMap(m.payments, STATUS_OK);
+  m.payModes = cleanMonthMap(m.payModes, MODE_OK);
+  m.lateFor = cleanMonthMap(m.lateFor, v=>MONTH_RE.test(String(v)));
+  if(Array.isArray(m.slots)){
+    m.slots = m.slots.filter(s=>s && typeof s==='object').map(s=>{
+      s.id = safeId(s.id);
+      s.takenChitNo = (s.takenChitNo===null || s.takenChitNo===undefined || s.takenChitNo==='') ? null : safeNum(s.takenChitNo, null);
+      s.chitTakenAmount = (s.chitTakenAmount===null || s.chitTakenAmount===undefined || s.chitTakenAmount==='') ? null : safeNum(s.chitTakenAmount, null);
+      if(s.payoutStatus!==undefined && s.payoutStatus!=='paid') s.payoutStatus = '';
+      if(s.payoutMode!==undefined && !MODE_OK(s.payoutMode)) s.payoutMode = '';
+      return s;
+    });
+  }
+  if(m.note!==undefined) m.note = safeStr(m.note);
+  if(m.isOrg!==undefined) m.isOrg = !!m.isOrg;
+  ['_name','_refBy','_removedAt'].forEach(k=>{ if(m[k]!==undefined) m[k] = safeStr(m[k]); });
+  return m;
+}
+function cleanNumMap(obj, keyRe){
+  const d = {};
+  if(obj && typeof obj==='object' && !Array.isArray(obj)) Object.keys(obj).forEach(k=>{ if(keyRe.test(k)) d[k] = safeNum(obj[k], 0); });
+  return d;
+}
+function sanitizeState(){
+  if(!state || typeof state!=='object') return;
+  const arr = v=>Array.isArray(v) ? v.filter(x=>x && typeof x==='object') : [];
+  state.people = arr(state.people).map(p=>{
+    p.id = safeId(p.id); p.name = safeStr(p.name);
+    if(p.refBy!==undefined) p.refBy = safeStr(p.refBy);
+    if(p.portalEmail!==undefined) p.portalEmail = safeStr(p.portalEmail);
+    return p;
+  });
+  state.refs = arr(state.refs).map(r=>{ r.id = safeId(r.id); r.name = safeStr(r.name); r.portalEmail = safeStr(r.portalEmail); return r; });
+  state.adminEmails = (Array.isArray(state.adminEmails) ? state.adminEmails : []).map(safeStr).filter(Boolean);
+  state.chits = arr(state.chits).map(c=>{
+    c.id = safeId(c.id); c.name = safeStr(c.name);
+    ['chitValue','totalMembers','durationMonths','openingCarry'].forEach(k=>{ c[k] = safeNum(c[k], 0); });
+    if(c.no!==undefined) c.no = safeNum(c.no, 0);
+    if(c.chitDay!==undefined && c.chitDay!=='') c.chitDay = safeNum(c.chitDay, '');
+    if(!MONTH_RE.test(String(c.startMonth))) c.startMonth = currentMonthKey();
+    c.members = arr(c.members).map(cleanMember);
+    if(c.removed!==undefined) c.removed = arr(c.removed).map(cleanMember);
+    if(c.payoutOverride!==undefined) c.payoutOverride = cleanMonthMap(c.payoutOverride, MONEY_OK);
+    if(c.denoms!==undefined){
+      c.denoms = cleanMonthMap(c.denoms, v=>v && typeof v==='object');
+      Object.keys(c.denoms).forEach(mk=>{ c.denoms[mk] = cleanNumMap(c.denoms[mk], /^(\d{1,4}|coins)$/); });
+    }
+    if(c.distributionSchedule!==undefined) c.distributionSchedule = cleanNumMap(c.distributionSchedule, /^\d{1,3}$/);
+    if(c.closedAt!==undefined) c.closedAt = safeStr(c.closedAt);
+    return c;
+  });
+  if(state.scheduleTemplates && typeof state.scheduleTemplates==='object'){
+    const t = {};
+    Object.keys(state.scheduleTemplates).forEach(v=>{ if(/^\d{1,9}$/.test(v)) t[v] = cleanNumMap(state.scheduleTemplates[v], /^\d{1,3}$/); });
+    state.scheduleTemplates = t;
+  }
+  if(state.nextChitNo!==undefined) state.nextChitNo = safeNum(state.nextChitNo, 1);
+}
+
 function migrate(){
+  sanitizeState();
   if(!Array.isArray(state.people)) state.people = [];
   if(!state.scheduleTemplates || typeof state.scheduleTemplates!=='object') state.scheduleTemplates = {};
   state.people.forEach(p=>{
@@ -593,6 +748,22 @@ function visibleMonthKeys(months, showAll){
   return months.slice(s, s+3);
 }
 // One payment cell (X / ! / L) with the Cash / UPI tag, shared by the admin and group-admin grids.
+// Group-admin cell: the status AND how it was collected are written out (Paid · Cash, Paid · UPI, Pending, Late).
+function refCellHtml(chit, m, mk){
+  const st = m.payments[mk] || '';
+  const mode = (m.payModes||{})[mk] || '';
+  const modeLbl = mode==='upi' ? 'UPI' : mode==='cash' ? 'Cash' : '';
+  let top = '—', sub = '', cls = 'blank';
+  if(st==='paid'){ top = 'Paid'; cls = 'paid'; sub = modeLbl || 'no mode'; }
+  else if(st==='late'){ top = 'Late'; cls = 'late'; sub = modeLbl || 'no mode'; }
+  else if(st==='pending'){ top = 'Pending'; cls = 'pending'; }
+  const lateFor = (m.lateFor||{})[mk];
+  const tip = [];
+  if(st==='late' && lateFor) tip.push("Paid late — settles "+monthLabel(lateFor)+"'s due");
+  if(sub==='no mode') tip.push('How it was collected is not recorded — tap to add Cash or UPI');
+  const title = tip.length ? ` title="${escapeAttr(tip.join(' · '))}"` : '';
+  return `<div class="rc ${cls}" ${chit.closed ? '' : 'data-cell="1" '}data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" data-month="${escapeAttr(mk)}"${title}><span>${top}</span>${sub ? `<small class="${sub==='no mode' ? 'nm' : ''}">${sub}</small>` : ''}</div>`;
+}
 function payCellHtml(chit, m, mk){
   const st = m.payments[mk] || '';
   const dispMap = {paid:'X', pending:'!', late:'L', '':'·'};
@@ -605,7 +776,7 @@ function payCellHtml(chit, m, mk){
   if(modeTxt) tips.push('Paid by '+(mode==='upi' ? 'UPI' : 'Cash'));
   const title = tips.length ? ` title="${escapeAttr(tips.join(' · '))}"` : '';
   const style = modeTxt ? ' style="flex-direction:column;line-height:1;gap:1px;"' : '';
-  return `<div class="pay-cell ${cls}" ${chit.closed ? '' : 'data-cell="1" '}data-chit="${chit.id}" data-member="${m.id}" data-month="${mk}"${title}${style}>${dispMap[st]||'·'}${modeTxt ? `<span style="font-size:7px;font-weight:700;">${modeTxt}</span>` : ''}</div>`;
+  return `<div class="pay-cell ${cls}" ${chit.closed ? '' : 'data-cell="1" '}data-chit="${chit.id}" data-member="${escapeAttr(m.id)}" data-month="${escapeAttr(mk)}"${title}${style}>${dispMap[st]||'·'}${modeTxt ? `<span style="font-size:7px;font-weight:700;">${modeTxt}</span>` : ''}</div>`;
 }
 // Point a member row at a different person; tidy up an unused "New Member N" placeholder person.
 function relinkMember(m, newPersonId){
@@ -868,10 +1039,10 @@ function chitDateFor(c, monthKey){
 }
 function closedBanner(c){
   if(c.closed){
-    return `<div class="card" style="border-color:var(--gold);"><b>Closed</b>${c.closedAt ? ' on '+new Date(c.closedAt).toLocaleDateString('en-IN') : ''} — group no. ${c.no||''} stays on the list for reference. Payments are read-only. <button class="btn small" data-reopen-chit="${c.id}">Reopen group</button></div>`;
+    return `<div class="card" style="border-color:var(--gold);"><b>Closed</b>${c.closedAt ? ' on '+new Date(c.closedAt).toLocaleDateString('en-IN') : ''} — group no. ${c.no||''} stays on the list for reference. Payments are read-only. <button class="btn small" data-reopen-chit="${escapeAttr(c.id)}">Reopen group</button></div>`;
   }
   if(isCompleted(c)){
-    return `<div class="card" style="border-color:var(--gold);">All ${c.durationMonths} months are over (last month ${monthLabel(lastMonthKey(c))}). <button class="btn primary small" data-close-chit="${c.id}">Close this group</button></div>`;
+    return `<div class="card" style="border-color:var(--gold);">All ${c.durationMonths} months are over (last month ${monthLabel(lastMonthKey(c))}). <button class="btn primary small" data-close-chit="${escapeAttr(c.id)}">Close this group</button></div>`;
   }
   return '';
 }
@@ -881,7 +1052,7 @@ function renderClosedGroupsCard(){
   const rows = closed.map(c=>{
     const led = chitLedger(c); const last = led[led.length-1];
     const pend = chitPendingCount(c);
-    return `<tr><td><button class="btn ghost small" data-nav="chit" data-id="${c.id}">${escapeHtml(chitLabel(c))}</button></td>
+    return `<tr><td><button class="btn ghost small" data-nav="chit" data-id="${escapeAttr(c.id)}">${escapeHtml(chitLabel(c))}</button></td>
       <td>${c.closedAt ? new Date(c.closedAt).toLocaleDateString('en-IN') : ''}</td>
       <td class="right num">${last ? fmt(last.closing) : '—'}</td>
       <td class="right">${pend>0 ? `<span class="badge neg">${pend} unpaid</span>` : '<span class="badge pos">clear</span>'}</td></tr>`;
@@ -893,7 +1064,7 @@ function renderClosedGroupsCard(){
 function renderReadyToCloseCard(){
   const ready = state.chits.filter(c=>!c.closed && isCompleted(c));
   if(!ready.length) return '';
-  return `<div class="card" style="border-color:var(--gold);"><h3>Completed — ready to close</h3>${ready.map(c=>`<div class="toolbar" style="margin-bottom:6px;"><span>${escapeHtml(chitLabel(c))} · ended ${monthLabel(lastMonthKey(c))}</span><span style="flex:1;"></span><button class="btn small primary" data-close-chit="${c.id}">Close</button></div>`).join('')}</div>`;
+  return `<div class="card" style="border-color:var(--gold);"><h3>Completed — ready to close</h3>${ready.map(c=>`<div class="toolbar" style="margin-bottom:6px;"><span>${escapeHtml(chitLabel(c))} · ended ${monthLabel(lastMonthKey(c))}</span><span style="flex:1;"></span><button class="btn small primary" data-close-chit="${escapeAttr(c.id)}">Close</button></div>`).join('')}</div>`;
 }
 function ymdToday(){ const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function addDaysYmd(ymd, n){ const d = new Date(ymd+'T00:00:00'); d.setDate(d.getDate()+n); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
@@ -995,14 +1166,8 @@ function renderInner(){
 
   const roles = rolesFor(currentUser.email);
   const avail = availableRoles(roles);
-  // A plain login (not a member or group admin) is a portal admin — remember it, so the same
-  // email can later also be a group admin or member without losing control.
-  if(!roles.person && !roles.ref && currentUser.email && !(state.adminEmails||[]).some(a=>normEmail(a)===normEmail(currentUser.email))){
-    if(!state.adminEmails) state.adminEmails = [];
-    state.adminEmails.push(currentUser.email.trim());
-    scheduleSave();
-  }
   const role = avail.includes(ui.role) ? ui.role : avail[0];
+  if(!role){ app.innerHTML = renderNoAccess(); attachNoAccessEvents(); return; }
   if(role==='admin') startReminderSubs();
   if(role==='member'){
     const chosen = roles.people.find(p=>p.id===ui.memberPersonId) || roles.people[0];
@@ -1053,8 +1218,10 @@ function renderLoginScreen(){
       </div>
       <div class="field"><label>Email</label><input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username"/></div>
       <div class="field"><label>Password</label><input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password"/></div>
+      <div id="loginNotice" style="color:var(--ink-soft);font-size:12.5px;margin-bottom:6px;">${escapeHtml(ui.loginNotice||'')}</div>
       <div id="loginError" style="color:var(--red);font-size:12.5px;margin-bottom:8px;min-height:16px;"></div>
       <button class="btn primary" id="btnLogin" style="width:100%;">Sign In</button>
+      <button class="btn ghost small" id="btnForgot" style="width:100%;margin-top:8px;">Forgot password?</button>
       <p style="font-size:11px;color:var(--ink-soft);margin-top:14px;text-align:center;">Accounts are created by your admin in the Firebase console — ask them if you don't have a login yet.</p>
     </div>
   </div>`;
@@ -1074,13 +1241,21 @@ function attachLoginEvents(){
     }
   };
   document.getElementById('btnLogin').addEventListener('click', doLogin);
+  document.getElementById('btnForgot')?.addEventListener('click', async ()=>{
+    const email = document.getElementById('loginEmail').value.trim();
+    const errEl = document.getElementById('loginError');
+    if(!email){ errEl.textContent = 'Enter your email above first, then tap Forgot password.'; return; }
+    try{ await sendPasswordResetEmail(auth, email); }
+    catch(e){ if(String((e && e.code) || '').includes('network')){ errEl.textContent = 'No internet connection.'; return; } }
+    errEl.style.color = 'var(--ink)';
+    errEl.textContent = 'If that email has an account, a password-reset link has been sent.';
+  });
   document.getElementById('loginPassword').addEventListener('keydown', (e)=>{ if(e.key==='Enter') doLogin(); });
 }
 
 function friendlyAuthError(e){
   const code = (e && e.code) || '';
-  if(code.includes('wrong-password') || code.includes('invalid-credential')) return 'Incorrect email or password.';
-  if(code.includes('user-not-found')) return "No account with that email — ask your admin to add one.";
+  if(code.includes('wrong-password') || code.includes('invalid-credential') || code.includes('user-not-found') || code.includes('invalid-email') || code.includes('user-disabled')) return 'Incorrect email or password.';
   if(code.includes('too-many-requests')) return 'Too many attempts — wait a moment and try again.';
   if(code.includes('network-request-failed')) return 'No internet connection.';
   return 'Could not sign in: ' + ((e && e.message) || 'unknown error');
@@ -1095,14 +1270,15 @@ function renderMobileQuickNav(){
     <button class="${ui.view==='people'?'active':''}" data-nav="people">People</button>
     <button class="${ui.view==='reminders'?'active':''}" data-nav="reminders">&#128276; Reminders</button>
   `;
+  if(isMainAdminView()) items += `<button class="${ui.view==='activity'?'active':''}" data-nav="activity">Activity</button>`;
   availableRoles(rolesFor(currentUser && currentUser.email)).filter(r=>r!=='admin').forEach(r=>{
-    items += `<button data-role="${r}">${r==='group' ? 'Group Admin view' : 'My Chits view'}</button>`;
+    items += `<button data-role="${escapeAttr(r)}">${r==='group' ? 'Group Admin view' : 'My Chits view'}</button>`;
   });
   activeChits().forEach(c=>{
-    items += `<button class="${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${c.id}">${escapeHtml(chitLabel(c))}</button>`;
+    items += `<button class="${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${escapeAttr(c.id)}">${escapeHtml(chitLabel(c))}</button>`;
   });
   state.chits.filter(c=>c.closed).forEach(c=>{
-    items += `<button class="${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${c.id}" style="opacity:.7;">${escapeHtml(chitLabel(c))} ✓</button>`;
+    items += `<button class="${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${escapeAttr(c.id)}" style="opacity:.7;">${escapeHtml(chitLabel(c))} ✓</button>`;
   });
   items += `<button id="btnNewChitQuick">+ New Chit</button>`;
   return items;
@@ -1121,20 +1297,21 @@ function renderSidebar(){
     <button class="nav-item ${ui.view==='reminders'?'active':''}" data-nav="reminders">
       <span>&#128276; Reminders</span>
     </button>`;
+  if(isMainAdminView()) items += `<button class="nav-item ${ui.view==='activity'?'active':''}" data-nav="activity"><span>&#128220; Activity log</span></button>`;
   const myRoles = availableRoles(rolesFor(currentUser && currentUser.email));
   if(myRoles.length>1){
     const label = {admin:'Portal Admin', group:'Group Admin', member:'My Chits'};
-    items += `<div class="nav-section-label">View as</div>` + myRoles.map(r=>`<button class="nav-item ${r==='admin'?'active':''}" data-role="${r}"><span>${label[r]}</span></button>`).join('');
+    items += `<div class="nav-section-label">View as</div>` + myRoles.map(r=>`<button class="nav-item ${r==='admin'?'active':''}" data-role="${escapeAttr(r)}"><span>${label[r]}</span></button>`).join('');
   }
   items += `<div class="nav-section-label">Chit Groups</div>`;
   activeChits().forEach(c=>{
-    items += `<button class="nav-item ${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${c.id}">
+    items += `<button class="nav-item ${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${escapeAttr(c.id)}">
       <span><i class="dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--gold);margin-right:7px;"></i>${escapeHtml(chitLabel(c))}</span>
     </button>`;
   });
   const closedGroups = state.chits.filter(c=>c.closed);
   if(closedGroups.length){
-    items += `<div class="nav-section-label">Closed groups</div>` + closedGroups.map(c=>`<button class="nav-item ${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${c.id}" style="opacity:.75;"><span>${escapeHtml(chitLabel(c))} ✓</span></button>`).join('');
+    items += `<div class="nav-section-label">Closed groups</div>` + closedGroups.map(c=>`<button class="nav-item ${ui.view==='chit'&&ui.chitId===c.id?'active':''}" data-nav="chit" data-id="${escapeAttr(c.id)}" style="opacity:.75;"><span>${escapeHtml(chitLabel(c))} ✓</span></button>`).join('');
   }
   items += `<button class="add-chit-btn" id="btnNewChit">+ New Chit Group</button>`;
   items += `
@@ -1144,7 +1321,7 @@ function renderSidebar(){
       ${cloudMeta.updatedBy ? `<br><span style="color:#BFE8DD;">Last updated by ${escapeHtml(cloudMeta.updatedBy)}</span>` : ''}
     </p>
     <button class="add-chit-btn" id="btnExport">&#8681; Download Backup</button>
-    <button class="add-chit-btn" id="btnImportTrigger">&#8593; Restore Backup</button>
+    ${isMainAdminView() ? '<button class="add-chit-btn" id="btnImportTrigger">&#8593; Restore Backup</button>' : ''}
     <input type="file" id="fileImport" accept="application/json" style="display:none;">
     <button class="add-chit-btn" id="btnSignOut">&#8617; Sign Out${currentUser?.email ? ' ('+escapeHtml(currentUser.email)+')' : ''}</button>
     <p style="font-size:10.5px;color:#BFE8DD;margin:8px 4px 0;line-height:1.4;">
@@ -1162,6 +1339,7 @@ function renderSidebar(){
 }
 
 function renderMain(){
+  if(ui.view==='activity') return renderActivityPage();
   if(ui.view==='reminders') return renderRemindersPage();
   if(ui.view==='dashboard') return renderDashboard();
   if(ui.view==='people') return renderPeople();
@@ -1178,9 +1356,9 @@ function renderRefManager(){
     const count = state.people.filter(p=>(p.refBy||'').toLowerCase()===r.name.toLowerCase()).length;
     return `<tr>
       <td><b>${escapeHtml(r.name)}</b> ${r.portalEmail ? '<span class="badge pos">Group admin</span>' : ''}</td>
-      <td><input class="cell-input" type="email" data-ref-email="${r.id}" value="${escapeAttr(r.portalEmail||'')}" placeholder="group admin login email"/></td>
+      <td><input class="cell-input" type="email" data-ref-email="${escapeAttr(r.id)}" value="${escapeAttr(r.portalEmail||'')}" placeholder="group admin login email"/></td>
       <td class="right num">${count}</td>
-      <td><button class="btn ghost small" data-ref-del="${r.id}" title="Remove this Ref">✕</button></td>
+      <td><button class="btn ghost small" data-ref-del="${escapeAttr(r.id)}" title="Remove this Ref">✕</button></td>
     </tr>`;
   }).join('');
   return `
@@ -1248,7 +1426,7 @@ function renderPayoutCard(chit){
       <td class="right num">${s.takenChitNo}</td>
       <td>${monthLabel(mk)}</td>
       <td class="right num">${fmt(amount)}</td>
-      <td><button class="btn ghost small" data-payout-admin="1" data-chit="${chit.id}" data-member="${m.id}" data-slot="${s.id}">${paid ? `<span class="badge pos">Paid${modeTxt ? ' · '+modeTxt : ''}</span>` : '<span class="badge neg">Not paid</span>'}</button></td>
+      <td><button class="btn ghost small" data-payout-admin="1" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" data-slot="${escapeAttr(s.id)}">${paid ? `<span class="badge pos">Paid${modeTxt ? ' · '+modeTxt : ''}</span>` : '<span class="badge neg">Not paid</span>'}</button></td>
     </tr>`;
   }).join('');
   return `
@@ -1271,7 +1449,7 @@ function renderRemovedCard(chit){
       <td><b>${escapeHtml(r._name || personName(r.personId))}</b></td>
       <td>${nos ? escapeHtml(nos) : '<span style="color:var(--ink-soft);">no chit no.</span>'}</td>
       <td>${r._removedAt ? new Date(r._removedAt).toLocaleDateString('en-IN') : ''}</td>
-      <td style="white-space:nowrap;"><button class="btn small primary" data-restore="${r.id}" data-chit="${chit.id}">Restore</button> <button class="btn ghost small" data-purge="${r.id}" data-chit="${chit.id}" title="Delete forever">✕</button></td>
+      <td style="white-space:nowrap;"><button class="btn small primary" data-restore="${escapeAttr(r.id)}" data-chit="${escapeAttr(chit.id)}">Restore</button> <button class="btn ghost small" data-purge="${escapeAttr(r.id)}" data-chit="${escapeAttr(chit.id)}" title="Delete forever">✕</button></td>
     </tr>`;
   }).join('');
   return `
@@ -1286,11 +1464,13 @@ function renderRemovedCard(chit){
 }
 
 function renderAdminEmailsCard(){
-  const list = state.adminEmails || [];
-  const rows = list.map(e=>{
-    const people = findPeopleByPortalEmail(e), ref = findRefByPortalEmail(e);
+  const seen = new Map();
+  BOOTSTRAP_ADMINS.forEach(e=>seen.set(normEmail(e), {email:e, builtIn:true}));
+  (state.adminEmails||[]).forEach(e=>{ const k = normEmail(e); if(k && !seen.has(k)) seen.set(k, {email:e, builtIn:false}); });
+  const rows = Array.from(seen.values()).map(({email, builtIn})=>{
+    const people = findPeopleByPortalEmail(email), ref = findRefByPortalEmail(email);
     const also = [ref ? 'Group admin ('+ref.name+')' : '', people.length ? 'Member ('+people.map(p=>p.name).join(', ')+')' : ''].filter(Boolean).join(' · ');
-    return `<tr><td><b>${escapeHtml(e)}</b></td><td>${also ? escapeHtml(also) : '<span style="color:var(--ink-soft);">portal admin only</span>'}</td><td><button class="btn ghost small" data-admin-del="${escapeAttr(e)}" title="Remove">✕</button></td></tr>`;
+    return `<tr><td><b>${escapeHtml(email)}</b>${builtIn ? ' <span class="badge">main admin</span>' : ''}</td><td>${also ? escapeHtml(also) : '<span style="color:var(--ink-soft);">portal admin only</span>'}</td><td>${builtIn ? '' : `<button class="btn ghost small" data-admin-del="${escapeAttr(email)}" title="Remove">✕</button>`}</td></tr>`;
   }).join('');
   return `
     <div class="card">
@@ -1301,9 +1481,9 @@ function renderAdminEmailsCard(){
       </div>
       <div class="table-scroll"><table>
         <thead><tr><th>Login email</th><th>Also</th><th></th></tr></thead>
-        <tbody>${rows || `<tr><td colspan="3" style="text-align:center;color:var(--ink-soft);padding:16px;">Admins appear here after they sign in.</td></tr>`}</tbody>
+        <tbody>${rows}</tbody>
       </table></div>
-      <div class="legend"><span style="color:var(--ink-soft);">Anyone who signs in with an email that is not a member or group admin is a portal admin and is listed here automatically. If a portal admin's email is also added as a group admin (Ref) or a member, they keep full control and get a "View as" switch between Portal Admin, Group Admin and My Chits. To give a group admin or member full control too, add their email here.</span></div>
+      <div class="legend"><span style="color:var(--ink-soft);">The main admin (built in) has everything, including the Activity log, Restore Backup and Delete Group. Other portal admins manage chits, members, group admins and this list. Group admins edit the collections of their own group's members. Members can only view. Only emails listed here are portal admins — nobody becomes an admin automatically.</span></div>
     </div>`;
 }
 
@@ -1336,13 +1516,13 @@ function renderPeople(){
     });
     return `<tr>
       <td><b>${escapeHtml(p.name)}</b> ${p.portalEmail ? `<span class="badge pos" title="Portal login enabled" style="margin-left:4px;">Portal</span>` : ''}</td>
-      <td><select class="cell-input" data-field="personRefBy" data-person="${p.id}">${refOptionsHtml(p.refBy||'')}</select></td>
-      <td><input class="cell-input" type="email" data-field="personPortalEmail" data-person="${p.id}" value="${escapeAttr(p.portalEmail||'')}" placeholder="member's login email"/></td>
+      <td><select class="cell-input" data-field="personRefBy" data-person="${escapeAttr(p.id)}">${refOptionsHtml(p.refBy||'')}</select></td>
+      <td><input class="cell-input" type="email" data-field="personPortalEmail" data-person="${escapeAttr(p.id)}" value="${escapeAttr(p.portalEmail||'')}" placeholder="member's login email"/></td>
       <td>${groups.length ? groups.map(g=>`<span class="badge" style="background:var(--gold-soft);color:var(--maroon-dark);margin-right:4px;">${escapeHtml(g)}</span>`).join('') : '<span style="color:var(--ink-soft);font-size:12px;">not in any group</span>'}</td>
       <td class="right num">${slotCount}</td>
       <td class="right num">${fmt(totalTaken)}</td>
       <td class="right">${pendingMonths>0?`<span class="badge neg">${pendingMonths}</span>`:'0'}</td>
-      <td style="white-space:nowrap;"><button class="btn ghost small" data-person-edit="${p.id}" title="Edit">✎</button><button class="btn ghost small" data-person-del="${p.id}" title="Delete">✕</button></td>
+      <td style="white-space:nowrap;"><button class="btn ghost small" data-person-edit="${escapeAttr(p.id)}" title="Edit">✎</button><button class="btn ghost small" data-person-del="${escapeAttr(p.id)}" title="Delete">✕</button></td>
     </tr>`;
   }).join('');
   return `
@@ -1365,7 +1545,7 @@ function renderPeople(){
 /* ============================= MEMBER PORTAL (read-only, per-person) ============================= */
 function siblingBarHtml(person, siblings){
   if(!siblings || siblings.length<2) return '';
-  return `<div class="portal-nav" style="position:static;margin-bottom:10px;"><span style="font-size:11.5px;color:var(--ink-soft);align-self:center;white-space:nowrap;">Viewing</span>${siblings.map(p=>`<button class="${p.id===person.id?'active':''}" data-member-person="${p.id}">${escapeHtml(p.name)}</button>`).join('')}</div>`;
+  return `<div class="portal-nav" style="position:static;margin-bottom:10px;"><span style="font-size:11.5px;color:var(--ink-soft);align-self:center;white-space:nowrap;">Viewing</span>${siblings.map(p=>`<button class="${p.id===person.id?'active':''}" data-member-person="${escapeAttr(p.id)}">${escapeHtml(p.name)}</button>`).join('')}</div>`;
 }
 
 function renderMemberPortal(person, siblings){
@@ -1445,13 +1625,13 @@ function renderMemberPortal(person, siblings){
 
   const pills = `<div class="portal-nav">
       <button class="${view==='dashboard'?'active':''}" data-portal-view="dashboard">Dashboard</button>
-      ${groups.map(g=>`<button class="${view===g.chit.id?'active':''}" data-portal-view="${g.chit.id}">${escapeHtml(chitLabel(g.chit))}</button>`).join('')}
+      ${groups.map(g=>`<button class="${view===g.chit.id?'active':''}" data-portal-view="${escapeAttr(g.chit.id)}">${escapeHtml(chitLabel(g.chit))}</button>`).join('')}
     </div>`;
 
   let bodyHtml;
   if(view==='dashboard'){
     const cards = groups.map(g=>`
-      <div class="card" style="cursor:pointer;" data-portal-view="${g.chit.id}">
+      <div class="card" style="cursor:pointer;" data-portal-view="${escapeAttr(g.chit.id)}">
         <div class="toolbar" style="margin-bottom:8px;">
           <h3 style="margin:0;">${escapeHtml(chitLabel(g.chit))}</h3>
           <span style="flex:1;"></span>
@@ -1500,7 +1680,7 @@ function attachMemberPortalEvents(){
   document.querySelectorAll('[data-member-person]').forEach(el=>{
     el.addEventListener('click', ()=>{ ui.memberPersonId = el.dataset.memberPerson; ui.portalView = 'dashboard'; render(); window.scrollTo(0,0); });
   });
-  document.getElementById('btnMemberSignOut')?.addEventListener('click', ()=> signOut(auth));
+  document.getElementById('btnMemberSignOut')?.addEventListener('click', ()=> signOutAndWipe());
   document.querySelectorAll('[data-portal-view]').forEach(el=>{
     el.addEventListener('click', ()=>{ ui.portalView = el.dataset.portalView; render(); window.scrollTo(0,0); });
   });
@@ -1512,7 +1692,7 @@ function renderReportDenomination(){
   if(months.length===0) return `<div class="empty-state"><p>No months to report on yet.</p></div>`;
   if(!ui.reportMonth || !months.includes(ui.reportMonth)) ui.reportMonth = months[months.length-1];
   const mk = ui.reportMonth;
-  const monthOptions = months.map(m=>`<option value="${m}" ${m===mk?'selected':''}>${monthLabel(m)}</option>`).join('');
+  const monthOptions = months.map(m=>`<option value="${escapeAttr(m)}" ${m===mk?'selected':''}>${monthLabel(m)}</option>`).join('');
   const r = denomReportData(mk);
   const dash = '<span style="color:var(--ink-soft);">—</span>';
   const diffHtml = d => d===0 ? '<span class="badge pos">Tally ✓</span>' : `<span class="badge neg">${d>0?'+':''}${fmt(d)}</span>`;
@@ -1618,7 +1798,7 @@ function renderRefPortal(ref){
 
   const pills = `<div class="portal-nav">
       <button class="${view==='dashboard'?'active':''}" data-ref-view="dashboard">Dashboard</button>
-      ${groups.map(g=>`<button class="${view===g.chit.id?'active':''}" data-ref-view="${g.chit.id}">${escapeHtml(chitLabel(g.chit))}</button>`).join('')}
+      ${groups.map(g=>`<button class="${view===g.chit.id?'active':''}" data-ref-view="${escapeAttr(g.chit.id)}">${escapeHtml(chitLabel(g.chit))}</button>`).join('')}
     </div>`;
   const dash = n => n ? fmt(n) : '<span style="color:var(--ink-soft);">—</span>';
   const toggleBtn = `<button class="btn ghost small" data-ref-toggle="1">${ui.refShowAll ? 'Show recent 3 months' : 'Show all months'}</button>`;
@@ -1647,7 +1827,7 @@ function renderRefPortal(ref){
         <td class="right num">${t.slot.takenChitNo}</td>
         <td>${monthLabel(t.mk)}</td>
         <td class="right num">${fmt(t.amount)}</td>
-        <td><button class="btn ghost small" data-payout="1" data-chit="${t.chit.id}" data-member="${t.member.id}" data-slot="${t.slot.id}">${paid ? `<span class="badge pos">Paid${modeTxt ? ' · '+modeTxt : ''}</span>` : '<span class="badge neg">Not paid</span>'}</button></td>
+        <td><button class="btn ghost small" data-payout="1" data-chit="${escapeAttr(t.chit.id)}" data-member="${escapeAttr(t.member.id)}" data-slot="${escapeAttr(t.slot.id)}">${paid ? `<span class="badge pos">Paid${modeTxt ? ' · '+modeTxt : ''}</span>` : '<span class="badge neg">Not paid</span>'}</button></td>
       </tr>`;
     }).join('');
     const notTakenRows = notTaken.map(t=>{
@@ -1694,22 +1874,41 @@ function renderRefPortal(ref){
       const chips = (member.slots||[]).filter(s=>s.takenChitNo).map(s=>`<span class="badge" style="background:var(--gold-soft);color:var(--ink);margin:0 4px 4px 0;">No ${s.takenChitNo}</span>`).join('') || '<span style="color:var(--ink-soft);font-size:11.5px;">Not taken</span>';
       const cells = member.isOrg
         ? `<td colspan="${vis.length}" style="color:var(--ink-soft);font-size:12px;white-space:normal;min-width:150px;">Kovil seat — no monthly payment</td>`
-        : vis.map(mk=>`<td>${payCellHtml(g.chit, member, mk)}</td>`).join('');
+        : vis.map(mk=>`<td>${refCellHtml(g.chit, member, mk)}</td>`).join('');
       return `<tr>
         <td style="min-width:130px;"><b>${escapeHtml(person.name)}</b></td>
         <td style="min-width:90px;">${chips}</td>
         ${cells}
-        <td style="min-width:140px;"><input class="cell-input" data-ref-note="1" data-chit="${g.chit.id}" data-member="${member.id}" value="${escapeAttr(member.note||'')}" placeholder="Note"/></td>
+        <td style="min-width:140px;"><input class="cell-input" data-ref-note="1" data-chit="${escapeAttr(g.chit.id)}" data-member="${escapeAttr(member.id)}" value="${escapeAttr(member.note||'')}" placeholder="Note"/></td>
       </tr>`;
     }).join('');
+    // Monthly totals for this group (own members only): collected, by Cash, by UPI, pending.
+    const amt = monthlyAmount(g.chit);
+    const tot = vis.map(mk=>{
+      let cash = 0, upi = 0, none = 0, pend = 0;
+      g.items.forEach(({member})=>{
+        if(member.isOrg) return;
+        const st = member.payments[mk], mode = (member.payModes||{})[mk];
+        if(st==='paid' || st==='late'){ if(mode==='cash') cash += amt; else if(mode==='upi') upi += amt; else none += amt; }
+        else if(st==='pending') pend += amt;
+      });
+      return {cash, upi, none, pend};
+    });
+    const money = n => n ? fmt(n) : '—';
+    const sumRow = (label, pick, cls) => `<tr class="sumrow ${cls||''}"><td colspan="2"><b>${label}</b></td>${tot.map(t=>`<td class="right num">${money(pick(t))}</td>`).join('')}<td></td></tr>`;
+    const foot = sumRow('Collected', t=>t.cash+t.upi+t.none, 'pos') + sumRow('· by Cash', t=>t.cash) + sumRow('· by UPI', t=>t.upi)
+      + (tot.some(t=>t.none) ? sumRow('· mode not recorded', t=>t.none) : '') + sumRow('Pending', t=>t.pend, 'neg');
+    const key = '<div class="rc-key"><span><i class="sw paid"></i>Paid · Cash / UPI</span><span><i class="sw pending"></i>Pending</span><span><i class="sw late"></i>Late-paid</span><span><i class="sw blank"></i>Not recorded</span></div>';
     bodyHtml = `
       <div class="card">
         <div class="toolbar"><h3 style="margin:0;">${escapeHtml(chitLabel(g.chit))}</h3><span style="flex:1;"></span>${months.length>3 ? toggleBtn : ''}</div>
         <div class="table-scroll"><table>
           <thead><tr><th>Member</th><th>Chit</th>${head}<th>Note</th></tr></thead>
           <tbody>${body}</tbody>
+          <tfoot>${foot}</tfoot>
         </table></div>
-        <div class="legend"><span style="color:var(--ink-soft);">Tap a cell to record how it was collected — Cash or UPI — or mark it not collected yet. Collected entries are locked (only the portal admin can change them). Notes can be edited.</span></div>
+        ${key}
+        <div class="legend"><span style="color:var(--ink-soft);">Tap a cell to record Cash or UPI, mark it Pending, or correct an entry — only for your own group's members. Changing a collected entry asks you to confirm. Totals above are for the months shown.</span></div>
       </div>`;
   }
 
@@ -1740,7 +1939,7 @@ function attachRefPortalEvents(){
       sendRemindersNow('Chit reminder', DEFAULT_REMINDER, targets);
     }, 'Send reminders');
   });
-  document.getElementById('btnRefSignOut')?.addEventListener('click', ()=> signOut(auth));
+  document.getElementById('btnRefSignOut')?.addEventListener('click', ()=> signOutAndWipe());
   document.querySelectorAll('[data-ref-view]').forEach(el=>{
     el.addEventListener('click', ()=>{ ui.refView = el.dataset.refView; render(); window.scrollTo(0,0); });
   });
@@ -1754,7 +1953,7 @@ function attachRefPortalEvents(){
     el.addEventListener('change', ()=>{
       const chit = state.chits.find(c=>c.id===el.dataset.chit);
       const m = chit && chit.members.find(x=>x.id===el.dataset.member);
-      if(m){ m.note = el.value; scheduleSave(); }
+      if(m && canEditMemberCollection(chit, m)){ m.note = el.value; scheduleSave(); }
     });
   });
   document.querySelectorAll('[data-payout]').forEach(el=>{
@@ -1763,6 +1962,7 @@ function attachRefPortalEvents(){
       const m = chit && chit.members.find(x=>x.id===el.dataset.member);
       const slot = m && (m.slots||[]).find(x=>x.id===el.dataset.slot);
       if(!slot) return;
+      if(!canEditMemberCollection(chit, m)){ notify(NO_PERMISSION); return; }
       if(slot.payoutStatus==='paid'){
         notify('This chit payout is already recorded as paid'+(slot.payoutMode ? ' by '+(slot.payoutMode==='upi' ? 'UPI' : 'Cash') : '')+'.\n\nIt is locked for group admins — ask the portal admin to change it.');
         return;
@@ -1791,7 +1991,7 @@ function renderReports(){
       <div class="empty-state"><div class="mark-big">&#3495;</div><p>No chit groups yet. Create one from the sidebar.</p></div>`;
   }
   const tabs = REPORT_TABS.map(t=>`
-    <button class="btn ${ui.reportTab===t.id?'primary':''} small" data-report-tab="${t.id}">${t.label}</button>
+    <button class="btn ${ui.reportTab===t.id?'primary':''} small" data-report-tab="${escapeAttr(t.id)}">${t.label}</button>
   `).join('');
 
   let body = '';
@@ -1818,7 +2018,7 @@ function renderReportMonth(){
   }
   const mk = ui.reportMonth;
 
-  const monthOptions = months.map(m=>`<option value="${m}" ${m===mk?'selected':''}>${monthLabel(m)}</option>`).join('');
+  const monthOptions = months.map(m=>`<option value="${escapeAttr(m)}" ${m===mk?'selected':''}>${monthLabel(m)}</option>`).join('');
 
   let totalOpening=0,totalCollection=0,totalPendingRecv=0,totalTotalCollection=0,totalChitPaid=0,totalClosing=0;
   const groupRows = [];
@@ -1830,7 +2030,7 @@ function renderReportMonth(){
     totalOpening+=row.opening; totalCollection+=row.collection; totalPendingRecv+=row.pendingReceived;
     totalTotalCollection+=row.totalCollection; totalChitPaid+=row.chitPaid; totalClosing+=row.closing;
     groupRows.push(`<tr>
-      <td><button class="btn ghost small" data-nav="chit" data-id="${c.id}">${escapeHtml(chitLabel(c))}</button></td>
+      <td><button class="btn ghost small" data-nav="chit" data-id="${escapeAttr(c.id)}">${escapeHtml(chitLabel(c))}</button></td>
       <td class="right num">${fmt(row.opening)}</td>
       <td class="right num">${fmt(row.collection)}</td>
       <td class="right num">${fmt(row.pendingReceived)}</td>
@@ -1902,7 +2102,7 @@ function renderReportChitWise(){
         <div class="toolbar">
           <h3 style="margin:0;">${escapeHtml(chitLabel(c))}</h3>
           <span style="flex:1;"></span>
-          <button class="btn ghost small" data-nav="chit" data-id="${c.id}">Open Group →</button>
+          <button class="btn ghost small" data-nav="chit" data-id="${escapeAttr(c.id)}">Open Group →</button>
         </div>
         <div class="sub" style="margin-bottom:10px;">Chit value ${fmt(c.chitValue)} · ${c.totalMembers} members · monthly ${fmt(monthlyAmount(c))} · current closing <b>${last?fmt(last.closing):'₹0'}</b></div>
         <div class="table-scroll">
@@ -2141,7 +2341,7 @@ function renderDashboard(){
             const rows2 = chitLedger(c);
             const last = rows2[rows2.length-1];
             return `<tr>
-              <td><button class="btn ghost small" data-nav="chit" data-id="${c.id}">${escapeHtml(chitLabel(c))}</button></td>
+              <td><button class="btn ghost small" data-nav="chit" data-id="${escapeAttr(c.id)}">${escapeHtml(chitLabel(c))}</button></td>
               <td class="right num">${fmt(c.chitValue)}</td>
               <td class="right num">${c.members.length}/${c.totalMembers}</td>
               <td class="right num">${fmt(monthlyAmount(c))}</td>
@@ -2177,7 +2377,7 @@ function renderChitView(chit){
   const availableToAdd = state.people.filter(p=>!memberPersonIds.has(p.id));
 
   // Members grid
-  const headerMonths = visibleMonths.map(mk=>`<th class="right">${monthLabel(mk)}<br><button class="btn ghost small" style="padding:1px 6px;font-size:10.5px;" data-markall-paid="1" data-chit="${chit.id}" data-month="${mk}">✓ All</button></th>`).join('');
+  const headerMonths = visibleMonths.map(mk=>`<th class="right">${monthLabel(mk)}<br><button class="btn ghost small" style="padding:1px 6px;font-size:10.5px;" data-markall-paid="1" data-chit="${escapeAttr(chit.id)}" data-month="${escapeAttr(mk)}">✓ All</button></th>`).join('');
   const sortedPeople = state.people.slice().sort((a,b)=>a.name.localeCompare(b.name));
   const takenPersonIds = new Set(chit.members.map(x=>x.personId));
   const orderedMembers = chit.members.slice().sort((a,b)=>(a.isOrg?1:0)-(b.isOrg?1:0) || a.sno-b.sno);
@@ -2189,11 +2389,11 @@ function renderChitView(chit){
     const slotsHtml = (m.slots||[]).map(s=>`
       <div style="display:flex;gap:4px;align-items:center;margin-bottom:2px;">
         <input class="cell-input num" style="width:34px;background:#F3F5F4;" type="number" placeholder="No"
-          data-field="slotNo" data-chit="${chit.id}" data-member="${m.id}" data-slot="${s.id}" value="${s.takenChitNo??''}"/>
+          data-field="slotNo" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" data-slot="${escapeAttr(s.id)}" value="${escapeAttr(s.takenChitNo??'')}"/>
         <span style="color:var(--ink-soft);">→</span>
         <input class="cell-input num" style="width:66px;background:#F3F5F4;" type="number" placeholder="₹"
-          data-field="slotAmt" data-chit="${chit.id}" data-member="${m.id}" data-slot="${s.id}" value="${s.chitTakenAmount??''}"/>
-        <button class="btn ghost small" style="padding:2px 6px;" data-del-slot="${s.id}" data-chit="${chit.id}" data-member="${m.id}" title="Remove slot">✕</button>
+          data-field="slotAmt" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" data-slot="${escapeAttr(s.id)}" value="${escapeAttr(s.chitTakenAmount??'')}"/>
+        <button class="btn ghost small" style="padding:2px 6px;" data-del-slot="${escapeAttr(s.id)}" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" title="Remove slot">✕</button>
       </div>`).join('');
     return `<tr>
       <td class="sticky-col" style="background:#fff;">
@@ -2201,19 +2401,19 @@ function renderChitView(chit){
           <b class="num">#${rowIdx+1}</b>
         </div>
       </td>
-      <td><select class="cell-input" data-field="personRefBy" data-person="${m.personId}" style="max-width:96px;">${refOptionsHtml(personRefBy(m.personId))}</select></td>
+      <td><select class="cell-input" data-field="personRefBy" data-person="${escapeAttr(m.personId)}" style="max-width:96px;">${refOptionsHtml(personRefBy(m.personId))}</select></td>
       <td style="min-width:215px;white-space:nowrap;">
-        <select class="cell-input" data-field="memberPerson" data-chit="${chit.id}" data-member="${m.id}" style="max-width:175px;">${sortedPeople.map(p=>`<option value="${p.id}" ${p.id===m.personId?'selected':''} ${(takenPersonIds.has(p.id) && p.id!==m.personId)?'disabled':''}>${escapeHtml(p.name)}</option>`).join('')}</select>
-        <button class="btn ghost small" style="padding:2px 6px;" data-rename-person="${m.personId}" title="Rename this person">✎</button>
-        <label style="display:block;font-size:10.5px;color:var(--ink-soft);margin-top:3px;white-space:normal;"><input type="checkbox" data-org-toggle="1" data-chit="${chit.id}" data-member="${m.id}" ${m.isOrg?'checked':''}/> Kovil seat (no monthly payment)</label>
+        <select class="cell-input" data-field="memberPerson" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" style="max-width:175px;">${sortedPeople.map(p=>`<option value="${escapeAttr(p.id)}" ${p.id===m.personId?'selected':''} ${(takenPersonIds.has(p.id) && p.id!==m.personId)?'disabled':''}>${escapeHtml(p.name)}</option>`).join('')}</select>
+        <button class="btn ghost small" style="padding:2px 6px;" data-rename-person="${escapeAttr(m.personId)}" title="Rename this person">✎</button>
+        <label style="display:block;font-size:10.5px;color:var(--ink-soft);margin-top:3px;white-space:normal;"><input type="checkbox" data-org-toggle="1" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}" ${m.isOrg?'checked':''}/> Kovil seat (no monthly payment)</label>
       </td>
       <td style="min-width:130px;">
         ${slotsHtml}
-        <button class="btn ghost small" style="padding:2px 6px;" data-add-slot="1" data-chit="${chit.id}" data-member="${m.id}">+ chit no</button>
+        <button class="btn ghost small" style="padding:2px 6px;" data-add-slot="1" data-chit="${escapeAttr(chit.id)}" data-member="${escapeAttr(m.id)}">+ chit no</button>
       </td>
       <td class="right num">${pendingCount>0?`<span class="badge neg">${pendingCount}</span>`:'0'}</td>
       ${cells}
-      <td>${chit.closed ? '' : `<button class="btn ghost small" data-del-member="${m.id}" data-chit="${chit.id}" title="Remove member">✕</button>`}</td>
+      <td>${chit.closed ? '' : `<button class="btn ghost small" data-del-member="${escapeAttr(m.id)}" data-chit="${escapeAttr(chit.id)}" title="Remove member">✕</button>`}</td>
     </tr>`;
   }).join('');
 
@@ -2227,15 +2427,15 @@ function renderChitView(chit){
       <td class="right num" style="font-weight:600;">${fmt(r.totalCollection)}</td>
       <td class="right num">
         <input class="cell-input num right" style="width:82px;text-align:right;" type="number"
-          data-field="payout" data-chit="${chit.id}" data-month="${r.monthKey}" value="${chit.payoutOverride[r.monthKey] ?? r.chitPaid}"/>
+          data-field="payout" data-chit="${escapeAttr(chit.id)}" data-month="${escapeAttr(r.monthKey)}" value="${escapeAttr(chit.payoutOverride[r.monthKey] ?? r.chitPaid)}"/>
       </td>
       <td class="right num" style="font-weight:700;${r.closing<0?'color:var(--red);':''}">${fmt(r.closing)}</td>
       <td class="right num">${(()=>{
         const dn = chit.denoms && chit.denoms[r.monthKey];
         const dt = dn ? denomTotal(dn) : null;
-        if(dt===null) return `<button class="btn ghost small" data-denom-open="${chit.id}" data-month="${r.monthKey}">Count</button>`;
+        if(dt===null) return `<button class="btn ghost small" data-denom-open="${escapeAttr(chit.id)}" data-month="${escapeAttr(r.monthKey)}">Count</button>`;
         const diff = dt - Math.round(r.closing);
-        return `<button class="btn ghost small" data-denom-open="${chit.id}" data-month="${r.monthKey}">${fmt(dt)}</button> ${diff===0 ? '<span class="badge pos">✓</span>' : `<span class="badge neg">${diff>0?'+':''}${fmt(diff)}</span>`}`;
+        return `<button class="btn ghost small" data-denom-open="${escapeAttr(chit.id)}" data-month="${escapeAttr(r.monthKey)}">${fmt(dt)}</button> ${diff===0 ? '<span class="badge pos">✓</span>' : `<span class="badge neg">${diff>0?'+':''}${fmt(diff)}</span>`}`;
       })()}</td>
     </tr>`).join('');
 
@@ -2250,10 +2450,10 @@ function renderChitView(chit){
   return `
     <div class="topbar">
       <div>
-        <h2>${escapeHtml(chitLabel(chit))} <button class="btn ghost small" data-edit-chit="${chit.id}">Edit</button></h2>
+        <h2>${escapeHtml(chitLabel(chit))} <button class="btn ghost small" data-edit-chit="${escapeAttr(chit.id)}">Edit</button></h2>
         <div class="sub">Chit value ${fmt(chit.chitValue)} · ${chit.totalMembers} members · monthly instalment ${fmt(mAmt)} · starts ${monthLabel(chit.startMonth)}${chit.chitDay ? ' · chit on the '+ordinal(chit.chitDay)+' of each month' : ''}</div>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">${chit.closed ? `<button class="btn" data-reopen-chit="${chit.id}">Reopen group</button>` : `<button class="btn" data-close-chit="${chit.id}">Close group</button>`}<button class="btn danger" data-del-chit="${chit.id}">Delete Group</button></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">${chit.closed ? `<button class="btn" data-reopen-chit="${escapeAttr(chit.id)}">Reopen group</button>` : `<button class="btn" data-close-chit="${escapeAttr(chit.id)}">Close group</button>`}${isMainAdminView() ? `<button class="btn danger" data-del-chit="${escapeAttr(chit.id)}">Delete Group</button>` : ''}</div>
     </div>
     ${closedBanner(chit)}
 
@@ -2270,7 +2470,7 @@ function renderChitView(chit){
       <div class="toolbar">
         <h3 style="margin:0;">Chit Distribution Schedule</h3>
         <span style="flex:1;"></span>
-        <button class="btn ghost small" data-edit-schedule="${chit.id}">Edit Schedule</button>
+        <button class="btn ghost small" data-edit-schedule="${escapeAttr(chit.id)}">Edit Schedule</button>
       </div>
       ${scheduleHtml}
       <div class="legend"><span style="color:var(--ink-soft);">Shared by every ${fmt(chit.chitValue)} group — edit it once and all of them update. It auto-fills a member's chit slot amount when you type a matching chit no. below.</span></div>
@@ -2430,6 +2630,13 @@ function attachEvents(){
       askConfirm('Reopen "'+chitLabel(chit)+'"?', ()=>{ chit.closed = false; delete chit.closedAt; scheduleSave(); }, 'Reopen');
     });
   });
+  document.getElementById('btnLogRefresh')?.addEventListener('click', ()=>{ if(isMainAdminView()) loadActivity(activityDays); });
+  document.getElementById('btnLogMore')?.addEventListener('click', ()=>{ if(isMainAdminView()) loadActivity(Math.min(60, activityDays+7)); });
+  document.getElementById('btnLogCsv')?.addEventListener('click', ()=>{ if(isMainAdminView()) downloadActivityCsv(filteredActivity()); });
+  document.getElementById('logWho')?.addEventListener('change', ()=>{ ui.logWho = document.getElementById('logWho').value; render(); });
+  document.getElementById('logKind')?.addEventListener('change', ()=>{ ui.logKind = document.getElementById('logKind').value; render(); });
+  document.getElementById('logQ')?.addEventListener('change', ()=>{ ui.logQ = document.getElementById('logQ').value; render(); });
+  document.querySelectorAll('[data-log-who]').forEach(el=>{ el.addEventListener('click', ()=>{ ui.logWho = el.dataset.logWho; render(); }); });
   document.getElementById('btnAddAdmin')?.addEventListener('click', ()=>{
     const email = (document.getElementById('adminNewEmail').value||'').trim();
     if(!email) return;
@@ -2440,7 +2647,9 @@ function attachEvents(){
   document.querySelectorAll('[data-admin-del]').forEach(el=>{
     el.addEventListener('click', ()=>{
       const email = el.dataset.adminDel;
-      askConfirm('Remove '+email+' from the portal admin list?\n\nIf this login is not a member or group admin it still signs in as a portal admin.', ()=>{
+      if(normEmail(email)===normEmail(currentUser.email)){ notify('You cannot remove your own portal admin access. Ask another portal admin to do it.'); return; }
+      if(BOOTSTRAP_ADMINS.some(a=>normEmail(a)===normEmail(email))){ notify('This is the built-in portal admin and cannot be removed.'); return; }
+      askConfirm('Remove '+email+' from the portal admins?\n\nThis login loses full control. A group admin keeps access to their own group; a member can only view.', ()=>{
         state.adminEmails = (state.adminEmails||[]).filter(a=>normEmail(a)!==normEmail(email));
         scheduleSave();
       }, 'Remove');
@@ -2658,7 +2867,7 @@ function attachEvents(){
   });
 
   document.getElementById('btnExport')?.addEventListener('click', exportBackup);
-  document.getElementById('btnSignOut')?.addEventListener('click', ()=> signOut(auth));
+  document.getElementById('btnSignOut')?.addEventListener('click', ()=> signOutAndWipe());
   document.getElementById('btnImportTrigger')?.addEventListener('click', ()=> document.getElementById('fileImport')?.click());
   document.getElementById('fileImport')?.addEventListener('change', importBackup);
 
@@ -2677,9 +2886,10 @@ function attachEvents(){
 
   document.querySelectorAll('[data-del-chit]').forEach(el=>{
     el.addEventListener('click', ()=>{
+      if(!isMainAdminView()){ notify(MAIN_ONLY); return; }
       const doomed = state.chits.find(c=>c.id===el.dataset.delChit);
       if(!doomed) return;
-      askConfirm('Delete the whole chit group "'+doomed.name+'" with all its members and payments?\n\nThis cannot be undone.', ()=>{
+      askPassword('Delete the whole chit group "'+doomed.name+'" with all its members and payments?\n\nThis cannot be undone.', ()=>{
         state.chits = state.chits.filter(c=>c.id!==el.dataset.delChit);
         ui.view='dashboard'; ui.chitId=null;
         scheduleSave();
@@ -2715,12 +2925,8 @@ function collectCell(chitId, memberId, monthKey){
   const chit = state.chits.find(c=>c.id===chitId);
   const m = chit && chit.members.find(x=>x.id===memberId);
   if(!m || m.isOrg) return;
-  const st = m.payments[monthKey] || '';
-  if(st==='paid' || st==='late'){
-    const mode = (m.payModes||{})[monthKey];
-    notify('Already collected'+(mode ? ' by '+(mode==='upi' ? 'UPI' : 'Cash') : '')+'.\n\nCollections are locked for group admins — ask the portal admin if this needs to be changed.');
-    return;
-  }
+  if(!canEditMemberCollection(chit, m)){ notify(NO_PERMISSION); return; }
+  if(chit.closed){ notify('This group is closed — payments are read-only.'); return; }
   openModal('collectStatus', chitId, {memberId, monthKey});
 }
 
@@ -2751,12 +2957,51 @@ function findPeopleByPortalEmail(email){
   if(!email) return [];
   return state.people.filter(p=>p.portalEmail && normEmail(p.portalEmail)===normEmail(email));
 }
+// Built-in portal admin(s): always allowed, so a wrong list or a restored backup can never lock everyone out.
+const BOOTSTRAP_ADMINS = ['dinesh@kovil.com'];
+function isListedAdmin(email){
+  const e = normEmail(email);
+  if(!e) return false;
+  return BOOTSTRAP_ADMINS.some(a=>normEmail(a)===e) || (state.adminEmails||[]).some(a=>normEmail(a)===e);
+}
+// Rights model:  portal admin = everything · group admin = edit the collections of their own group's members
+//                member = read only · anyone else = no access (nobody becomes an admin automatically)
 function rolesFor(email){
   const people = findPeopleByPortalEmail(email);
   const person = people[0] || null;
   const ref = findRefByPortalEmail(email);
-  const listed = (state.adminEmails||[]).some(a=>normEmail(a)===normEmail(email));
-  return {person, people, ref, admin: (!person && !ref) || listed};
+  return {person, people, ref, admin: isListedAdmin(email)};
+}
+function activeRole(){
+  if(!currentUser || !state) return null;
+  const avail = availableRoles(rolesFor(currentUser.email));
+  return avail.includes(ui.role) ? ui.role : (avail[0] || null);
+}
+const NO_PERMISSION = 'You can only change the collections of your own group members.';
+function canEditMemberCollection(chit, member){
+  const role = activeRole();
+  if(role==='admin') return true;
+  if(role==='group'){
+    const ref = findRefByPortalEmail(currentUser.email);
+    const p = member && state.people.find(x=>x.id===member.personId);
+    return !!(ref && p && !member.isOrg && nameKey(p.refBy)===nameKey(ref.name));
+  }
+  return false;                       // members are read-only
+}
+// The main admin (built-in owner) has everything. Other portal admins manage chits, members, group admins and the admin list;
+// only the main admin can view the activity log, restore a backup or delete a whole chit group.
+function isMainAdmin(email){ const e = normEmail(email); return !!e && BOOTSTRAP_ADMINS.some(a=>normEmail(a)===e); }
+function isMainAdminView(){ return !!currentUser && activeRole()==='admin' && isMainAdmin(currentUser.email); }
+const MAIN_ONLY = 'Only the main admin can do this.';
+
+function renderNoAccess(){
+  return `<div style="max-width:420px;margin:12vh auto 0;padding:0 16px;"><div class="card"><h3>No access yet</h3>
+    <p style="font-size:13px;">${escapeHtml(currentUser.email||'')} is not linked to a member, a group admin or a portal admin.</p>
+    <p style="font-size:13px;color:var(--ink-soft);">Ask your portal admin to add this email on the People page, then sign in again.</p>
+    <button class="btn primary" id="btnNoAccessSignOut" style="width:100%;">Sign Out</button></div></div>`;
+}
+function attachNoAccessEvents(){
+  document.getElementById('btnNoAccessSignOut')?.addEventListener('click', ()=> signOutAndWipe());
 }
 function availableRoles(r){
   const a = [];
@@ -2769,7 +3014,7 @@ function roleBarHtml(current){
   const avail = availableRoles(rolesFor(currentUser && currentUser.email));
   if(avail.length<2) return '';
   const label = {admin:'Portal Admin', group:'Group Admin', member:'My Chits'};
-  return `<div class="portal-nav" style="position:static;margin-bottom:10px;"><span style="font-size:11.5px;color:var(--ink-soft);align-self:center;white-space:nowrap;">View as</span>${avail.map(r=>`<button class="${r===current?'active':''}" data-role="${r}">${label[r]}</button>`).join('')}</div>`;
+  return `<div class="portal-nav" style="position:static;margin-bottom:10px;"><span style="font-size:11.5px;color:var(--ink-soft);align-self:center;white-space:nowrap;">View as</span>${avail.map(r=>`<button class="${r===current?'active':''}" data-role="${escapeAttr(r)}">${label[r]}</button>`).join('')}</div>`;
 }
 function attachRoleEvents(){
   document.querySelectorAll('[data-role]').forEach(el=>{
@@ -2872,26 +3117,56 @@ function exportBackup(){
   setTimeout(()=>URL.revokeObjectURL(url), 2000);
 }
 
+const BACKUP_MAX_BYTES = 5*1024*1024;
+function validateBackup(p){
+  if(!p || typeof p !== 'object' || Array.isArray(p)) return 'the file is not a ledger backup';
+  if(!Array.isArray(p.chits)) return 'it has no chit groups list';
+  if(p.chits.length > 200) return 'too many chit groups';
+  if(p.people !== undefined && !Array.isArray(p.people)) return 'the people list is not valid';
+  if(Array.isArray(p.people) && p.people.length > 5000) return 'too many people';
+  for(const c of p.chits){
+    if(!c || typeof c !== 'object' || Array.isArray(c)) return 'a chit group entry is not valid';
+    if(!Array.isArray(c.members)) return 'a chit group has no members list';
+    if(c.members.length > 500) return 'a chit group has too many members';
+    if(c.members.some(m=>!m || typeof m !== 'object')) return 'a member entry is not valid';
+  }
+  return '';
+}
+function summarizeLedger(st){
+  let members = 0, payments = 0;
+  (st.chits||[]).forEach(c=>{ (c.members||[]).forEach(m=>{ if(!m.isOrg) members++; payments += Object.keys(m.payments||{}).length; }); });
+  return {groups:(st.chits||[]).length, people:(st.people||[]).length, members, payments};
+}
 function importBackup(e){
+  if(!isMainAdminView()){ if(e && e.target) e.target.value = ''; notify(MAIN_ONLY); return; }
   const file = e.target.files && e.target.files[0];
   if(!file) return;
+  e.target.value = '';
+  if(file.size > BACKUP_MAX_BYTES){ notify('That file is too large to be a ledger backup (limit 5 MB).'); return; }
   const reader = new FileReader();
   reader.onload = ()=>{
-    try{
-      const parsed = JSON.parse(reader.result);
-      if(!parsed || !Array.isArray(parsed.chits)) throw new Error('Not a valid backup file');
-      state = parsed;
-      migrate();
-      scheduleSave();
-      ui.view='dashboard'; ui.chitId=null; ui.sidebarOpen=false;
-      render();
-      alert('Backup restored.');
-    }catch(err){
-      alert('Could not read that file as a chit ledger backup: '+err.message);
-    }
+    let parsed;
+    try{ parsed = JSON.parse(reader.result); }catch(err){ notify('Could not read that file — it is not valid backup data.'); return; }
+    const problem = validateBackup(parsed);
+    if(problem){ notify('This is not a valid chit ledger backup: '+problem+'.'); return; }
+    // Clean it exactly as loading from the cloud would, then show what would change.
+    const current = state;
+    state = parsed; sanitizeState(); const cleaned = state; state = current;
+    const a = summarizeLedger(cleaned), b = summarizeLedger(current);
+    askPassword(
+      'Restore this backup?\n\nIt REPLACES all current data.\n\nIn the file: '+a.groups+' groups · '+a.people+' people · '+a.members+' members · '+a.payments+' payments\nNow: '+b.groups+' groups · '+b.people+' people · '+b.members+' members · '+b.payments+' payments\n\nA copy of the current data is downloaded first.',
+      ()=>{
+        exportBackup();
+        cleaned.adminEmails = Array.from(new Set([...(current.adminEmails||[]), ...(cleaned.adminEmails||[])]));
+        state = cleaned; migrate();
+        logEvent('backup','Backup restored: '+a.groups+' groups, '+a.people+' people, '+a.members+' members, '+a.payments+' payments');
+        lastLoggedJson = JSON.stringify(state);
+        scheduleSave();
+        ui.view = 'dashboard'; ui.chitId = null; ui.sidebarOpen = false;
+        render();
+      }, 'Restore');
   };
   reader.readAsText(file);
-  e.target.value = '';
 }
 
 /* ============================= MODALS ============================= */
@@ -2914,7 +3189,7 @@ function renderModal(){
           <div class="field"><label>Total Members</label><input id="fMembers" type="number" placeholder="20"/></div>
         </div>
         <div class="field-row">
-          <div class="field"><label>Start Month</label><input id="fStart" type="month" value="${currentMonthKey()}"/></div>
+          <div class="field"><label>Start Month</label><input id="fStart" type="month" value="${escapeAttr(currentMonthKey())}"/></div>
           <div class="field"><label>Duration (months) — members + 1 Kovil seat</label><input id="fDuration" type="number" placeholder="21"/></div>
         </div>
         <div class="field"><label>Opening Balance Carried Forward (₹)</label><input id="fOpening" type="number" value="0"/></div>
@@ -3003,15 +3278,15 @@ function renderModal(){
         <h3>Edit Chit Group</h3>
         <div class="field"><label>Group Name</label><input id="fName" value="${escapeAttr(chit.name)}"/></div>
         <div class="field-row">
-          <div class="field"><label>Chit Value (₹)</label><input id="fValue" type="number" value="${chit.chitValue}"/></div>
-          <div class="field"><label>Total Members</label><input id="fMembers" type="number" value="${chit.totalMembers}"/></div>
+          <div class="field"><label>Chit Value (₹)</label><input id="fValue" type="number" value="${escapeAttr(chit.chitValue)}"/></div>
+          <div class="field"><label>Total Members</label><input id="fMembers" type="number" value="${escapeAttr(chit.totalMembers)}"/></div>
         </div>
         <div class="field-row">
-          <div class="field"><label>Start Month</label><input id="fStart" type="month" value="${chit.startMonth}"/></div>
-          <div class="field"><label>Duration (months)</label><input id="fDuration" type="number" value="${chit.durationMonths}"/></div>
+          <div class="field"><label>Start Month</label><input id="fStart" type="month" value="${escapeAttr(chit.startMonth)}"/></div>
+          <div class="field"><label>Duration (months)</label><input id="fDuration" type="number" value="${escapeAttr(chit.durationMonths)}"/></div>
         </div>
-        <div class="field"><label>Opening Balance Carried Forward (₹)</label><input id="fOpening" type="number" value="${chit.openingCarry}"/></div>
-        <div class="field"><label>Chit day of the month (for date reminders)</label><input id="fChitDay" type="number" min="1" max="31" value="${chit.chitDay||''}"/></div>
+        <div class="field"><label>Opening Balance Carried Forward (₹)</label><input id="fOpening" type="number" value="${escapeAttr(chit.openingCarry)}"/></div>
+        <div class="field"><label>Chit day of the month (for date reminders)</label><input id="fChitDay" type="number" min="1" max="31" value="${escapeAttr(chit.chitDay||'')}"/></div>
         <div class="modal-actions">
           <button class="btn" id="mCancel">Cancel</button>
           <button class="btn primary" id="mSave">Save Changes</button>
@@ -3083,7 +3358,7 @@ function renderModal(){
     const available = state.people.filter(p=>!memberPersonIds.has(p.id));
     const rows = available.map(p=>`
       <label style="display:flex;align-items:center;gap:8px;padding:7px 2px;border-bottom:1px solid var(--line);font-size:13px;">
-        <input type="checkbox" value="${p.id}" class="existingMemberCheck"/> ${escapeHtml(p.name)}
+        <input type="checkbox" value="${escapeAttr(p.id)}" class="existingMemberCheck"/> ${escapeHtml(p.name)}
       </label>`).join('');
     container.innerHTML = `
       <div class="modal">
@@ -3118,8 +3393,8 @@ function renderModal(){
     const rowsHtml = DENOMS.map(v=>`
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
         <span style="width:64px;font-weight:700;">₹${v}</span><span style="color:var(--ink-soft);">×</span>
-        <input type="number" min="0" inputmode="numeric" class="denomIn" data-v="${v}" value="${cur[v] ?? ''}" style="${inputStyle}"/>
-        <span class="num" data-sub="${v}" style="margin-left:auto;color:var(--ink-soft);">₹0</span>
+        <input type="number" min="0" inputmode="numeric" class="denomIn" data-v="${escapeAttr(v)}" value="${escapeAttr(cur[v] ?? '')}" style="${inputStyle}"/>
+        <span class="num" data-sub="${escapeAttr(v)}" style="margin-left:auto;color:var(--ink-soft);">₹0</span>
       </div>`).join('');
     container.innerHTML = `
       <div class="modal" style="max-height:90vh;overflow-y:auto;">
@@ -3128,7 +3403,7 @@ function renderModal(){
         ${rowsHtml}
         <div style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;">
           <span style="width:64px;font-weight:700;">Coins</span><span style="color:var(--ink-soft);">₹</span>
-          <input type="number" min="0" inputmode="numeric" class="denomIn" data-v="coins" value="${cur.coins ?? ''}" style="${inputStyle}"/>
+          <input type="number" min="0" inputmode="numeric" class="denomIn" data-v="coins" value="${escapeAttr(cur.coins ?? '')}" style="${inputStyle}"/>
         </div>
         <div style="border-top:1px solid var(--line);padding-top:10px;font-size:13.5px;">
           <div style="display:flex;justify-content:space-between;"><span>Cash counted</span><b class="num" id="dnTotal">₹0</b></div>
@@ -3180,7 +3455,7 @@ function renderModal(){
         <h3>Add member</h3>
         <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-6px;">${escapeHtml(chit.name)}</p>
         <div class="field"><label>Pick an existing person</label>
-          <select id="amPerson"><option value="">— New person (type the name below) —</option>${avail.map(p=>`<option value="${p.id}">${escapeHtml(p.name)}</option>`).join('')}</select></div>
+          <select id="amPerson"><option value="">— New person (type the name below) —</option>${avail.map(p=>`<option value="${escapeAttr(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</select></div>
         <div class="field" id="amNameWrap"><label>New person's name</label><input id="amName" placeholder="Full name"/></div>
         <div class="field"><label>Ref By</label><select id="amRef">${refOptionsHtml('')}</select>
           <p style="font-size:11px;color:var(--ink-soft);margin:4px 0 0;">Need a new Ref? Add it on the People page first.</p></div>
@@ -3287,22 +3562,72 @@ function renderModal(){
     };
   }
 
+  if(ui.modal.type==='reauth'){
+    container.innerHTML = `
+      <div class="modal">
+        <h3>Confirm it's you</h3>
+        <p style="font-size:13px;white-space:pre-line;">${escapeHtml(ui.modal.message||'')}</p>
+        <div class="field"><label>Your password</label><input id="rePass" type="password" autocomplete="current-password"/></div>
+        <div id="reErr" style="color:var(--red);font-size:12.5px;min-height:16px;"></div>
+        <div class="modal-actions"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mSave">${escapeHtml(ui.modal.okLabel||'Confirm')}</button></div>
+      </div>`;
+    document.body.appendChild(container);
+    document.getElementById('mCancel').onclick = ()=>{ reauthCallback = null; closeModal(); };
+    document.getElementById('mSave').onclick = async ()=>{
+      const err = document.getElementById('reErr');
+      const pw = document.getElementById('rePass').value;
+      if(!pw){ err.textContent = 'Enter your password.'; return; }
+      try{ await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(auth.currentUser.email, pw)); }
+      catch(e){ err.textContent = 'Incorrect password.'; return; }
+      const cb = reauthCallback; reauthCallback = null; ui.modal = null;
+      if(cb) cb();
+      render();
+    };
+  }
+
+  if(ui.modal.type==='conflict'){
+    container.innerHTML = `
+      <div class="modal">
+        <h3>Newer changes found</h3>
+        <p style="font-size:13px;">Someone else saved changes while you were editing, so your latest change was <b>not</b> saved yet.</p>
+        <p style="font-size:12.5px;color:var(--ink-soft);">Load the latest data (your unsaved change is dropped), or keep yours and overwrite theirs.</p>
+        <div class="modal-actions"><button class="btn" id="cfLoad">Load latest</button><button class="btn danger" id="cfKeep">Overwrite with mine</button></div>
+      </div>`;
+    document.body.appendChild(container);
+    document.getElementById('cfLoad').onclick = ()=>{
+      if(conflict){ try{ state = JSON.parse(conflict.payload); migrate(); lastLoggedJson = JSON.stringify(state); }catch(_){} lastSeenStamp = conflict.ms; }
+      conflict = null; dirty = false; timerPending = false; clearTimeout(saveTimer);
+      ui.modal = null; render();
+    };
+    document.getElementById('cfKeep').onclick = ()=>{
+      if(conflict) lastSeenStamp = conflict.ms;
+      conflict = null; ui.modal = null; render(); persist();
+    };
+  }
+
   if(ui.modal.type==='collectStatus'){
     const chit = state.chits.find(c=>c.id===ui.modal.chitId);
     const m = chit.members.find(x=>x.id===ui.modal.memberId);
     const mk = ui.modal.monthKey;
-    let mode = (m.payModes||{})[mk] || 'cash';
+    const st = m.payments[mk] || '';
+    const savedMode = (m.payModes||{})[mk] || '';
+    let mode = savedMode || 'cash';
+    const who = personName(m.personId);
+    const modeWord = savedMode==='upi' ? ' by UPI' : savedMode==='cash' ? ' by Cash' : '';
+    const nowTxt = st==='paid' ? 'Collected'+modeWord : st==='late' ? 'Collected late'+modeWord : st==='pending' ? 'Not collected yet' : 'Nothing recorded';
     const modeBtn = (key,label)=>`<button class="btn small ${mode===key?'primary':''}" data-mode="${key}" style="flex:1;padding:10px;">${label}</button>`;
     container.innerHTML = `
       <div class="modal">
         <h3>Collection</h3>
-        <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-6px;">${escapeHtml(personName(m.personId))} — ${monthLabel(mk)} · ${fmt(monthlyAmount(chit))}</p>
+        <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-6px;">${escapeHtml(who)} — ${monthLabel(mk)} · ${fmt(monthlyAmount(chit))}</p>
+        <p style="font-size:12.5px;margin:-4px 0 10px;">Now: <b>${escapeHtml(nowTxt)}</b></p>
         <div style="font-size:11.5px;color:var(--ink-soft);margin-bottom:4px;">Collected by</div>
         <div style="display:flex;gap:8px;margin-bottom:12px;">${modeBtn('cash','Cash')}${modeBtn('upi','UPI')}</div>
         <button class="btn primary" data-collect="paid" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">✓ Collected</button>
         <button class="btn" data-collect="late" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">L Collected late (settles an earlier due)</button>
-        <button class="btn" data-collect="pending" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">! Not collected yet</button>
-        <p style="font-size:11.5px;color:var(--ink-soft);margin:4px 0 0;">Once collected, only the portal admin can change it.</p>
+        <button class="btn" data-collect="pending" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">! Not collected yet (pending)</button>
+        ${st ? '<button class="btn ghost" data-collect="clear" style="width:100%;text-align:left;margin-bottom:8px;padding:10px 14px;">Clear this entry</button>' : ''}
+        <p style="font-size:11.5px;color:var(--ink-soft);margin:4px 0 0;">Changing an entry that is already collected asks you to confirm.</p>
         <div class="modal-actions"><button class="btn" id="mCancel">Cancel</button></div>
       </div>`;
     document.body.appendChild(container);
@@ -3313,12 +3638,25 @@ function renderModal(){
     }));
     document.querySelectorAll('[data-collect]').forEach(btn=>btn.addEventListener('click', ()=>{
       const v = btn.dataset.collect;
+      if(!canEditMemberCollection(chit, m)){ ui.modal = null; notify(NO_PERMISSION); return; }
       if(v==='late'){ ui.modal = null; openModal('lateEntry', chit.id, {memberId:m.id, monthKey:mk, mode}); return; }
-      if(!m.payModes) m.payModes = {};
-      if(m.lateFor) delete m.lateFor[mk];
-      if(v==='paid'){ m.payments[mk] = 'paid'; m.payModes[mk] = mode; }
-      else { m.payments[mk] = 'pending'; delete m.payModes[mk]; }
-      scheduleSave(); ui.modal = null; render();
+      const apply = ()=>{
+        if(!m.payModes) m.payModes = {};
+        if(m.lateFor) delete m.lateFor[mk];
+        if(v==='paid'){ m.payments[mk] = 'paid'; m.payModes[mk] = mode; }
+        else if(v==='pending'){ m.payments[mk] = 'pending'; delete m.payModes[mk]; }
+        else { delete m.payments[mk]; delete m.payModes[mk]; }
+        scheduleSave();
+      };
+      const same = (v==='paid' && st==='paid' && savedMode===mode) || (v==='pending' && st==='pending') || (v==='clear' && !st);
+      if(same){ ui.modal = null; render(); return; }
+      if(st==='paid' || st==='late'){
+        const to = v==='paid' ? 'Collected by '+(mode==='upi' ? 'UPI' : 'Cash') : v==='pending' ? 'Not collected yet' : 'Entry cleared';
+        ui.modal = null;
+        askConfirm('Change '+who+' — '+monthLabel(mk)+'?\n\nFrom: '+nowTxt+'\nTo: '+to, apply, 'Change');
+        return;
+      }
+      apply(); ui.modal = null; render();
     }));
   }
 
@@ -3334,9 +3672,9 @@ function renderModal(){
         <h3>Add person to my group</h3>
         <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-6px;">They will be listed under ${escapeHtml(ref.name)}.</p>
         <div class="field"><label>Someone who has no Ref yet</label>
-          <select id="raPerson"><option value="">— New person (type the name below) —</option>${free.map(p=>`<option value="${p.id}">${escapeHtml(p.name)}</option>`).join('')}</select></div>
+          <select id="raPerson"><option value="">— New person (type the name below) —</option>${free.map(p=>`<option value="${escapeAttr(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</select></div>
         <div class="field" id="raNameWrap"><label>New person's name</label><input id="raName" placeholder="Full name"/></div>
-        ${myChits.length ? `<div class="field"><label>Enrol in chit group(s)</label>${myChits.map(c=>`<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:4px;"><input type="checkbox" class="raChit" value="${c.id}"/> ${escapeHtml(chitLabel(c))}</label>`).join('')}</div>` : ''}
+        ${myChits.length ? `<div class="field"><label>Enrol in chit group(s)</label>${myChits.map(c=>`<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:4px;"><input type="checkbox" class="raChit" value="${escapeAttr(c.id)}"/> ${escapeHtml(chitLabel(c))}</label>`).join('')}</div>` : ''}
         <div id="raErr" style="color:var(--red);font-size:12.5px;min-height:16px;"></div>
         <div class="modal-actions"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mSave">Add to my group</button></div>
       </div>`;
@@ -3366,7 +3704,7 @@ function renderModal(){
       document.querySelectorAll('.raChit').forEach(cb=>{
         if(!cb.checked) return;
         const chit = state.chits.find(c=>c.id===cb.value);
-        if(!chit || chit.members.some(m=>m.personId===personId)) return;
+        if(!chit || !myChitIds.includes(chit.id) || chit.members.some(m=>m.personId===personId)) return;
         const archived = (chit.removed||[]).find(r=>r.personId===personId);
         if(archived){ restoreMember(chit, archived.id); return; }
         const sno = chit.members.length ? Math.max(...chit.members.map(m=>m.sno))+1 : 1;
@@ -3382,7 +3720,7 @@ function renderModal(){
     const slot = (m.slots||[]).find(x=>x.id===ui.modal.slotId);
     const mk = addMonths(chit.startMonth, Number(slot.takenChitNo)-1);
     const cur = slot.payoutStatus==='paid' ? (slot.payoutMode||'paid') : '';
-    const opt = (key,label)=>`<button class="btn ${cur===key?'primary':''}" data-payset="${key}" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">${label}</button>`;
+    const opt = (key,label)=>`<button class="btn ${cur===key?'primary':''}" data-payset="${escapeAttr(key)}" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">${label}</button>`;
     container.innerHTML = `
       <div class="modal">
         <h3>Chit payout</h3>
@@ -3408,8 +3746,8 @@ function renderModal(){
     const mk = ui.modal.monthKey;
     const cur = m.payments[mk] || '';
     let mode = (m.payModes||{})[mk] || '';
-    const opt = (key,label)=>`<button class="btn ${cur===key?'primary':''}" data-set="${key}" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">${label}</button>`;
-    const modeBtn = (key,label)=>`<button class="btn small ${mode===key?'primary':''}" data-mode="${key}" style="flex:1;padding:9px;">${label}</button>`;
+    const opt = (key,label)=>`<button class="btn ${cur===key?'primary':''}" data-set="${escapeAttr(key)}" style="width:100%;text-align:left;margin-bottom:8px;padding:12px 14px;font-size:14px;">${label}</button>`;
+    const modeBtn = (key,label)=>`<button class="btn small ${mode===key?'primary':''}" data-mode="${escapeAttr(key)}" style="flex:1;padding:9px;">${label}</button>`;
     container.innerHTML = `
       <div class="modal">
         <h3>Payment status</h3>
@@ -3468,7 +3806,7 @@ function renderModal(){
         <p style="font-size:12.5px;color:var(--ink-soft);margin-top:-6px;">
           ${escapeHtml(personName(m.personId))} is paying <b>${monthLabel(monthKey)}</b>'s collection late. Which month's due does this settle?
         </p>
-        <div class="field"><label>Original Due Month</label><input id="fForMonth" type="month" value="${monthKey}"/></div>
+        <div class="field"><label>Original Due Month</label><input id="fForMonth" type="month" value="${escapeAttr(monthKey)}"/></div>
         <div class="modal-actions">
           <button class="btn" id="mCancel">Cancel</button>
           <button class="btn primary" id="mSave">Mark as Late-Paid</button>
@@ -3477,6 +3815,7 @@ function renderModal(){
     document.body.appendChild(container);
     document.getElementById('mCancel').onclick = closeModal;
     document.getElementById('mSave').onclick = ()=>{
+      if(!canEditMemberCollection(chit, m)){ ui.modal = null; notify(NO_PERMISSION); return; }
       const forMonth = document.getElementById('fForMonth').value || monthKey;
       m.payments[monthKey] = 'late';
       if(!m.payModes) m.payModes = {};
@@ -3500,7 +3839,246 @@ function escapeHtml(s){ return String(s??'').replace(/[&<>"']/g, c=>({'&':'&amp;
 function escapeAttr(s){ return escapeHtml(s); }
 
 /* ============================= INIT ============================= */
+/* ---- Session control: idle timeout, maximum session length, wipe local data on sign-out ---- */
+const IDLE_MS = 30*60*1000;        // sign out after 30 minutes without activity
+const SESSION_MS = 12*60*60*1000;  // and after 12 hours since the password sign-in
+let lastActivity = Date.now(), sessionTimer = null, reauthCallback = null;
+function touchActivity(){ lastActivity = Date.now(); }
+function startSessionGuard(){
+  stopSessionGuard();
+  lastActivity = Date.now();
+  ['pointerdown','keydown','touchstart','scroll'].forEach(ev=>window.addEventListener(ev, touchActivity, {passive:true}));
+  sessionTimer = setInterval(checkSession, 30000);
+  if(typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', checkSession);
+}
+function stopSessionGuard(){
+  if(sessionTimer){ clearInterval(sessionTimer); sessionTimer = null; }
+  if(typeof window.removeEventListener === 'function'){
+    ['pointerdown','keydown','touchstart','scroll'].forEach(ev=>window.removeEventListener(ev, touchActivity));
+  }
+  if(typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', checkSession);
+}
+function checkSession(){
+  if(!auth || !auth.currentUser) return;
+  flushLog();                                   // retries any log entries that are still waiting
+  const idle = Date.now() - lastActivity > IDLE_MS;
+  const signedInAt = auth.currentUser.metadata ? Date.parse(auth.currentUser.metadata.lastSignInTime) : NaN;
+  const tooOld = Number.isFinite(signedInAt) && (Date.now() - signedInAt > SESSION_MS);
+  if(idle) signOutAndWipe('You were signed out after 30 minutes of inactivity.');
+  else if(tooOld) signOutAndWipe('For your security, please sign in again (sessions last 12 hours).');
+}
+// Signs out and removes the ledger copy kept on this phone — unless some changes are not uploaded yet.
+async function signOutAndWipe(notice){
+  try{ if(notice) sessionStorage.setItem('chit-notice', notice); }catch(_){}
+  logEvent('logout', notice ? 'Signed out automatically — '+notice : 'Signed out');
+  try{ await flushLog(); }catch(_){}
+  const unsynced = dirty || conflict || saving || !cloudOk || (typeof navigator !== 'undefined' && navigator.onLine === false);
+  try{ await signOut(auth); }catch(_){}
+  if(!unsynced){
+    try{ await terminate(db); await clearIndexedDbPersistence(db); }catch(e){ console.warn('Could not clear the local copy:', e); }
+  }
+  try{ location.reload(); }catch(_){}
+}
+// Asks for the account password again before something destructive.
+function askPassword(message, onOk, okLabel){
+  reauthCallback = onOk;
+  openModal('reauth', null, {message, okLabel});
+}
+
+/* ============================= ACTIVITY LOG =============================
+   Every save is compared with the previous state; each difference becomes a log entry (who, when, what).
+   Entries are written in the background to chitLedgerApp/log-<date> (one small document per day). A failed
+   log write never blocks saving — the entries wait and are retried. */
+const MODE_NAME = {cash:'Cash', upi:'UPI'};
+function stName(st, mode){
+  const m = mode ? ' ('+(MODE_NAME[mode]||mode)+')' : '';
+  return st==='paid' ? 'Paid'+m : st==='late' ? 'Late-paid'+m : st==='pending' ? 'Pending' : 'Cleared';
+}
+function diffLedger(a, b){
+  const ev = [];
+  const add = (kind, text, extra)=>ev.push(Object.assign({kind, text}, extra||{}));
+  const byId = arr => { const m = new Map(); (arr||[]).forEach(x=>{ if(x && x.id!==undefined) m.set(x.id, x); }); return m; };
+  const pa = byId(a.people), pb = byId(b.people);
+  const pname = id => (pb.get(id) || pa.get(id) || {}).name || 'Unknown';
+  pb.forEach((p,id)=>{
+    const o = pa.get(id);
+    if(!o){ add('people','Person added: '+p.name+(p.refBy ? ' (Ref '+p.refBy+')' : ''), {person:p.name}); return; }
+    if(o.name!==p.name) add('people','Person renamed: '+o.name+' → '+p.name, {person:p.name});
+    if((o.refBy||'')!==(p.refBy||'')) add('people','Ref By changed for '+p.name+': '+(o.refBy||'none')+' → '+(p.refBy||'none'), {person:p.name});
+    if((o.portalEmail||'')!==(p.portalEmail||'')) add('people','Login email changed for '+p.name+': '+(o.portalEmail||'none')+' → '+(p.portalEmail||'none'), {person:p.name});
+  });
+  pa.forEach((p,id)=>{ if(!pb.has(id)) add('people','Person deleted: '+p.name, {person:p.name}); });
+  const ra = byId(a.refs), rb = byId(b.refs);
+  rb.forEach((r,id)=>{
+    const o = ra.get(id);
+    if(!o){ add('admin','Ref added: '+r.name); return; }
+    if(o.name!==r.name) add('admin','Ref renamed: '+o.name+' → '+r.name);
+    if((o.portalEmail||'')!==(r.portalEmail||'')) add('admin','Group admin login for '+r.name+': '+(o.portalEmail||'none')+' → '+(r.portalEmail||'none'));
+  });
+  ra.forEach((r,id)=>{ if(!rb.has(id)) add('admin','Ref deleted: '+r.name); });
+  const aa = new Set((a.adminEmails||[]).map(normEmail)), ab = new Set((b.adminEmails||[]).map(normEmail));
+  ab.forEach(e=>{ if(!aa.has(e)) add('admin','Portal admin added: '+e); });
+  aa.forEach(e=>{ if(!ab.has(e)) add('admin','Portal admin removed: '+e); });
+  const sa = a.reminderSettings||{}, sb = b.reminderSettings||{};
+  Object.keys(Object.assign({}, sa, sb)).forEach(k=>{ if(!!sa[k]!==!!sb[k]) add('admin','Reminder setting "'+k+'" turned '+(sb[k] ? 'on' : 'off')); });
+  const ta = a.scheduleTemplates||{}, tb = b.scheduleTemplates||{};
+  Object.keys(Object.assign({}, ta, tb)).forEach(v=>{ if(JSON.stringify(ta[v])!==JSON.stringify(tb[v])) add('chit','Shared schedule changed for chit value '+fmt(Number(v))); });
+  const ca = byId(a.chits), cb = byId(b.chits);
+  cb.forEach((c,cid)=>{
+    const o = ca.get(cid), label = chitLabel(c);
+    if(!o){ add('chit','Chit group created: '+label, {chit:label}); return; }
+    if(o.name!==c.name) add('chit','Chit group renamed: '+chitLabel(o)+' → '+label, {chit:label});
+    ['chitValue','totalMembers','durationMonths','startMonth','openingCarry','chitDay'].forEach(k=>{
+      const x = o[k]===undefined ? '' : o[k], y = c[k]===undefined ? '' : c[k];
+      if(String(x)!==String(y)) add('chit','Group setting changed in '+label+': '+k+' '+x+' → '+y, {chit:label});
+    });
+    if(!!o.closed!==!!c.closed) add('chit',(c.closed ? 'Group closed: ' : 'Group reopened: ')+label, {chit:label});
+    if(JSON.stringify(o.distributionSchedule||{})!==JSON.stringify(c.distributionSchedule||{})) add('chit','Distribution schedule changed in '+label, {chit:label});
+    const po = o.payoutOverride||{}, pc = c.payoutOverride||{};
+    Object.keys(Object.assign({}, po, pc)).forEach(mk=>{ if(String(po[mk]||'')!==String(pc[mk]||'')) add('chit','Chit Paid changed in '+label+' for '+monthLabel(mk)+': '+(po[mk]||'auto')+' → '+(pc[mk]||'auto'), {chit:label}); });
+    const da = o.denoms||{}, dc = c.denoms||{};
+    Object.keys(Object.assign({}, da, dc)).forEach(mk=>{ if(JSON.stringify(da[mk])!==JSON.stringify(dc[mk])) add('chit',(dc[mk] ? 'Cash count saved: ' : 'Cash count cleared: ')+label+' '+monthLabel(mk), {chit:label}); });
+    const ma = byId(o.members), mb = byId(c.members);
+    mb.forEach((m,mid)=>{
+      const om = ma.get(mid), who = pname(m.personId);
+      if(!om){ add('member','Member added to '+label+': '+who, {chit:label, person:who}); return; }
+      if(om.personId!==m.personId) add('member','Member row changed in '+label+': '+pname(om.personId)+' → '+who, {chit:label, person:who});
+      if(!!om.isOrg!==!!m.isOrg) add('member','Kovil seat '+(m.isOrg ? 'turned on' : 'turned off')+' for '+who+' in '+label, {chit:label, person:who});
+      if((om.note||'')!==(m.note||'')) add('member','Note on '+who+' ('+label+'): "'+String(om.note||'').slice(0,40)+'" → "'+String(m.note||'').slice(0,40)+'"', {chit:label, person:who});
+      const p0 = om.payments||{}, p1 = m.payments||{}, d0 = om.payModes||{}, d1 = m.payModes||{};
+      Object.keys(Object.assign({}, p0, p1)).sort().forEach(mk=>{
+        const s0 = p0[mk]||'', s1 = p1[mk]||'', x0 = d0[mk]||'', x1 = d1[mk]||'';
+        if(s0!==s1 || x0!==x1) add('payment', who+' — '+label+' — '+monthLabel(mk)+': '+stName(s0,x0)+' → '+stName(s1,x1), {chit:label, person:who, month:mk});
+      });
+      const l0 = byId(om.slots), l1 = byId(m.slots);
+      const payTxt = s => s && s.payoutStatus==='paid' ? 'Paid'+(s.payoutMode ? ' ('+(MODE_NAME[s.payoutMode]||s.payoutMode)+')' : '') : 'Not paid';
+      l1.forEach((s,sid)=>{
+        const o2 = l0.get(sid);
+        if(!o2){ add('slot','Chit no. '+s.takenChitNo+' given to '+who+' in '+label, {chit:label, person:who}); return; }
+        if(String(o2.takenChitNo)!==String(s.takenChitNo)) add('slot','Chit no. changed for '+who+' in '+label+': '+o2.takenChitNo+' → '+s.takenChitNo, {chit:label, person:who});
+        if(String(o2.chitTakenAmount)!==String(s.chitTakenAmount)) add('slot','Chit amount changed for '+who+' in '+label+': '+o2.chitTakenAmount+' → '+s.chitTakenAmount, {chit:label, person:who});
+        if(payTxt(o2)!==payTxt(s)) add('slot','Chit payout for '+who+' in '+label+': '+payTxt(o2)+' → '+payTxt(s), {chit:label, person:who});
+      });
+      l0.forEach((s,sid)=>{ if(!l1.has(sid)) add('slot','Chit no. '+s.takenChitNo+' removed from '+who+' in '+label, {chit:label, person:who}); });
+    });
+    ma.forEach((m,mid)=>{ if(!mb.has(mid)){ const who = pname(m.personId); add('member','Member removed from '+label+': '+who, {chit:label, person:who}); } });
+  });
+  ca.forEach((c,cid)=>{ if(!cb.has(cid)) add('chit','Chit group deleted: '+chitLabel(c), {chit:chitLabel(c)}); });
+  return ev;
+}
+const MAX_LOG_PER_SAVE = 150;
+let logQueue = [], logFlushing = false, loginLogged = false, lastLoggedJson = null;
+function logEvent(kind, text, extra){
+  if(!currentUser) return;
+  const e = Object.assign({id:uid('log'), at:new Date().toISOString(), by:currentUser.email, role:activeRole()||'', kind, text:String(text).slice(0,240)}, extra||{});
+  Object.keys(e).forEach(k=>{ if(e[k]===undefined) delete e[k]; });          // the database refuses undefined values
+  logQueue.push(e);
+  if(logQueue.length>2000) logQueue.splice(0, logQueue.length-2000);
+}
+function logChanges(newPayload){
+  try{
+    if(lastLoggedJson){
+      const events = diffLedger(JSON.parse(lastLoggedJson), JSON.parse(newPayload));
+      events.slice(0, MAX_LOG_PER_SAVE).forEach(ev=>logEvent(ev.kind, ev.text, {chit:ev.chit, person:ev.person, month:ev.month}));
+      if(events.length>MAX_LOG_PER_SAVE) logEvent('other','…and '+(events.length-MAX_LOG_PER_SAVE)+' more changes in the same save');
+    }
+    lastLoggedJson = newPayload;
+  }catch(e){ console.warn('Activity log:', e); }
+  flushLog();
+}
+function istDay(iso){ return new Date(Date.parse(iso)+5.5*3600*1000).toISOString().slice(0,10); }
+function ymdAdd(ymd, n){ const d = new Date(ymd+'T00:00:00Z'); d.setUTCDate(d.getUTCDate()+n); return d.toISOString().slice(0,10); }
+async function flushLog(){
+  if(logFlushing || !logQueue.length || !db || !auth || !auth.currentUser) return;
+  logFlushing = true;
+  const batch = logQueue.splice(0, 300);
+  try{
+    const byDay = {};
+    batch.forEach(e=>{ const d = istDay(e.at); (byDay[d] = byDay[d] || []).push(e); });
+    for(const day of Object.keys(byDay)){
+      await setDoc(doc(db,'chitLedgerApp','log-'+day), {entries: arrayUnion(...byDay[day])}, {merge:true});
+    }
+  }catch(e){
+    console.warn('Activity log not saved yet (will retry):', e);
+    logQueue = batch.concat(logQueue).slice(-2000);
+  }finally{ logFlushing = false; }
+}
+function logLoginOnce(){
+  if(loginLogged) return;
+  loginLogged = true;
+  const role = activeRole();
+  const what = role==='admin' ? (isMainAdmin(currentUser.email) ? 'main admin' : 'portal admin') : role==='group' ? 'group admin' : role==='member' ? 'member' : '';
+  logEvent('login','Signed in'+(what ? ' as '+what : ''));
+  flushLog();
+}
+let activityEntries = [], activityDays = 7, activityLoaded = false, activityLoading = false;
+async function loadActivity(days){
+  if(activityLoading || !db) return;
+  activityLoading = true; render();
+  try{
+    const out = [], today = istDay(new Date().toISOString());
+    for(let i=0;i<days;i++){
+      const snap = await getDoc(doc(db,'chitLedgerApp','log-'+ymdAdd(today, -i)));
+      if(snap.exists()) (snap.data().entries||[]).forEach(e=>out.push(e));
+    }
+    activityEntries = out.sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));
+    activityDays = days; activityLoaded = true;
+  }catch(e){ console.warn('Activity log load failed:', e); notify('Could not load the activity log: '+((e && e.message) || e)); }
+  activityLoading = false; render();
+}
+function csvCell(v){
+  let s = String(v===null || v===undefined ? '' : v);
+  if(/^[=+\-@]/.test(s)) s = "'"+s;                 // stops spreadsheet formula injection
+  return '"'+s.replace(/"/g,'""')+'"';
+}
+function downloadActivityCsv(rows){
+  const csv = ['When,Who,Role,Type,Group,What'].concat(rows.map(e=>[new Date(e.at).toLocaleString('en-IN'), e.by, e.role, e.kind, e.chit||'', e.text].map(csvCell).join(','))).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'})); a.download = 'chit-activity-log.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+const LOG_KINDS = [['payment','Payments'],['member','Members in groups'],['people','People'],['chit','Chit groups'],['slot','Chit numbers / payouts'],['admin','Admins & settings'],['backup','Backups'],['login','Sign-ins'],['logout','Sign-outs'],['other','Other']];
+function filteredActivity(){
+  const who = ui.logWho||'', kind = ui.logKind||'', q = (ui.logQ||'').trim().toLowerCase();
+  return activityEntries.filter(e=>(!who || e.by===who) && (!kind || e.kind===kind) && (!q || ((e.text||'')+' '+(e.chit||'')+' '+(e.person||'')).toLowerCase().includes(q)));
+}
+function renderActivityPage(){
+  const head = `<div class="topbar"><div><h2>Activity log</h2><div class="sub">Who changed what, recorded automatically</div></div></div>`;
+  if(!isMainAdminView()) return head+`<div class="card"><p style="margin:0;">${escapeHtml(MAIN_ONLY)}</p></div>`;
+  if(!activityLoaded && !activityLoading) Promise.resolve().then(()=>loadActivity(activityDays));
+  const filtered = filteredActivity(), shown = filtered.slice(0,300);
+  const counts = {};
+  activityEntries.forEach(e=>{ if(e.kind!=='login' && e.kind!=='logout') counts[e.by] = (counts[e.by]||0)+1; });
+  const people = Array.from(new Set(activityEntries.map(e=>e.by))).sort();
+  const rows = shown.map(e=>`<tr><td style="white-space:nowrap;font-size:12px;">${escapeHtml(new Date(e.at).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}))}</td>
+    <td style="font-size:12px;"><b>${escapeHtml(e.by||'')}</b><br><span class="badge">${escapeHtml(e.role||'')}</span></td>
+    <td style="white-space:normal;min-width:200px;font-size:12.5px;">${escapeHtml(e.text||'')}</td></tr>`).join('');
+  return head+`
+    <div class="card">
+      <div class="toolbar">
+        <select id="logWho"><option value="">Everyone</option>${people.map(p=>`<option value="${escapeAttr(p)}" ${p===(ui.logWho||'')?'selected':''}>${escapeHtml(p)}</option>`).join('')}</select>
+        <select id="logKind"><option value="">All changes</option>${LOG_KINDS.map(([k,l])=>`<option value="${k}" ${k===(ui.logKind||'')?'selected':''}>${l}</option>`).join('')}</select>
+        <input id="logQ" placeholder="Search name or group" value="${escapeAttr(ui.logQ||'')}" style="flex:1;min-width:130px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;"/>
+      </div>
+      <div class="toolbar" style="margin-top:6px;">
+        <button class="btn small" id="btnLogRefresh">Refresh</button>
+        <button class="btn small" id="btnLogMore" ${activityDays>=60?'disabled':''}>Load 7 more days</button>
+        <button class="btn small" id="btnLogCsv" ${filtered.length?'':'disabled'}>Download CSV</button>
+      </div>
+      <p style="font-size:12px;color:var(--ink-soft);margin:8px 0 0;">${activityLoading ? 'Loading…' : 'Last '+activityDays+' days · '+filtered.length+' entr'+(filtered.length===1?'y':'ies')+(filtered.length>shown.length ? ' (showing the newest '+shown.length+')' : '')}</p>
+      ${Object.keys(counts).length ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${Object.keys(counts).sort((a,b)=>counts[b]-counts[a]).map(k=>`<button class="btn ghost small" data-log-who="${escapeAttr(k)}">${escapeHtml(k)} · ${counts[k]}</button>`).join('')}</div>` : ''}
+    </div>
+    <div class="card">
+      <div class="table-scroll"><table>
+        <thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="3" style="text-align:center;color:var(--ink-soft);padding:18px;">${activityLoading ? 'Loading…' : 'No activity recorded for this period yet.'}</td></tr>`}</tbody>
+      </table></div>
+      <div class="legend"><span style="color:var(--ink-soft);">Entries are written automatically in the background. This page is for the main admin only.</span></div>
+    </div>`;
+}
+
 function init(){
+  try{ const n = sessionStorage.getItem('chit-notice'); if(n){ ui.loginNotice = n; sessionStorage.removeItem('chit-notice'); } }catch(_){}
   render(); // shows setup/connecting screen immediately
   if(!FIREBASE_CONFIGURED) return;
 
@@ -3508,10 +4086,14 @@ function init(){
     authLoading = false;
     if(user){
       currentUser = user;
+      ui.loginNotice = '';
+      startSessionGuard();
       subscribeToCloudData();
     } else {
       currentUser = null;
       state = null;
+      loginLogged = false; lastLoggedJson = null;
+      stopSessionGuard();
       if(unsubscribeSnapshot){ unsubscribeSnapshot(); unsubscribeSnapshot = null; }
       if(reminderSubs){ reminderSubs.forEach(u=>u()); reminderSubs = null; }
     }
@@ -3521,9 +4103,35 @@ function init(){
 init();
 
 /* ============================= PWA: SERVICE WORKER ============================= */
+let swReg = null, swReloading = false;
+function showUpdateBanner(){
+  if(document.getElementById('updateBanner')) return;
+  const b = document.createElement('div');
+  b.id = 'updateBanner';
+  b.setAttribute && b.setAttribute('role', 'status');
+  b.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:100;background:#0E8C7F;color:#fff;padding:12px 14px;border-radius:12px;display:flex;gap:10px;align-items:center;justify-content:space-between;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.25);';
+  b.innerHTML = '<span>A new version is ready.</span><button id="btnUpdateNow" style="background:#fff;color:#0E8C7F;border:0;border-radius:8px;padding:8px 14px;font-weight:600;font-size:13px;">Update</button>';
+  document.body.appendChild(b);
+  document.getElementById('btnUpdateNow').addEventListener('click', ()=>{
+    if(dirty || saving){ notify('Your last change is still being saved — wait a moment, then tap Update.'); return; }
+    if(swReg && swReg.waiting) swReg.waiting.postMessage({type:'SKIP_WAITING'}); else location.reload();
+  });
+}
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{
-    navigator.serviceWorker.register('service-worker.js').catch(e=>console.warn('SW registration failed:', e));
+    navigator.serviceWorker.register('service-worker.js').then(reg=>{
+      swReg = reg;
+      if(reg.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+      reg.addEventListener('updatefound', ()=>{
+        const nw = reg.installing;
+        if(!nw) return;
+        nw.addEventListener('statechange', ()=>{ if(nw.state==='installed' && navigator.serviceWorker.controller) showUpdateBanner(); });
+      });
+      setInterval(()=>{ reg.update().catch(()=>{}); }, 30*60*1000);
+    }).catch(e=>console.warn('SW registration failed:', e));
+    navigator.serviceWorker.addEventListener('controllerchange', ()=>{
+      if(swReloading) return; swReloading = true; location.reload();
+    });
   });
 }
 </script>
